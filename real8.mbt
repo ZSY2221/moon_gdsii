@@ -40,52 +40,23 @@ pub fn decode_real8_u64(bits : UInt64) -> Double {
     }
   }
   let msb_pos = 63 - mant.clz()
+  // IBM REAL8 exp_ibm in [0, 127], msb_pos in [0, 55] -> exp2 is strictly in [-312, 251],
+  // which lies wholly inside the IEEE-754 normal exponent range [-1022, 1023].
   let mut exp2 = 4 * (exp_ibm - 64) - 56 + msb_pos
-  if exp2 > 1023 {
-    let inf_bits = (sign << 63) | (0x7FFUL << 52)
-    return inf_bits.reinterpret_as_double()
-  }
-  if exp2 >= -1022 {
-    let shift = msb_pos - 52
-    let mut sig = if shift >= 0 {
-      round_shift_right_even(mant, shift)
-    } else {
-      mant << -shift
-    }
-    if sig >= 1UL << 53 {
-      sig = sig >> 1
-      exp2 = exp2 + 1
-      if exp2 > 1023 {
-        let inf_bits = (sign << 63) | (0x7FFUL << 52)
-        return inf_bits.reinterpret_as_double()
-      }
-    }
-    let ieee_exp = (exp2 + 1023).to_uint64()
-    let frac = sig & 0x000F_FFFF_FFFF_FFFFUL
-    let out = (sign << 63) | (ieee_exp << 52) | frac
-    return out.reinterpret_as_double()
-  }
-  if exp2 >= -1075 {
-    // Subnormal range for IEEE-754 double: value = mant * 2^(exp2 - msb_pos)
-    // Output subnormal represents integer * 2^-1074, so total right shift:
-    let shift = msb_pos - exp2 - 1074
-    let sig = round_shift_right_even(mant, shift)
-    if sig == 0UL {
-      return if sign == 1UL { -0.0 } else { 0.0 }
-    }
-    if sig >= 1UL << 52 {
-      // Rounded up to minimum normal (exp = 1)
-      let out = (sign << 63) | (1UL << 52) | (sig & 0x000F_FFFF_FFFF_FFFFUL)
-      return out.reinterpret_as_double()
-    }
-    let out = (sign << 63) | sig
-    return out.reinterpret_as_double()
-  }
-  if sign == 1UL {
-    -0.0
+  let shift = msb_pos - 52
+  let mut sig = if shift >= 0 {
+    round_shift_right_even(mant, shift)
   } else {
-    0.0
+    mant << -shift
   }
+  if sig >= 1UL << 53 {
+    sig = sig >> 1
+    exp2 = exp2 + 1
+  }
+  let ieee_exp = (exp2 + 1023).to_uint64()
+  let frac = sig & 0x000F_FFFF_FFFF_FFFFUL
+  let out = (sign << 63) | (ieee_exp << 52) | frac
+  out.reinterpret_as_double()
 }
 
 ///|
@@ -151,10 +122,7 @@ pub fn encode_real8_u64(value : Double) -> UInt64 raise GdsError {
   let mut exp2 = 0
   let mut sig = 0UL
   if ieee_exp == 0 {
-    // Subnormal double: integer value = frac * 2^-1074
-    if frac == 0UL {
-      return 0UL
-    }
+    // IEEE-754 subnormal double (value != 0.0 already checked above)
     let msb = 63 - frac.clz()
     sig = frac << (52 - msb)
     exp2 = msb - 1074
@@ -196,4 +164,69 @@ pub fn encode_real8(value : Double) -> Bytes raise GdsError {
     arr.push(((u >> shift) & 0xFFUL).to_byte())
   }
   Bytes::from_array(arr)
+}
+
+///|
+/// Detailed IBM System/360 64-bit `REAL8` bit-field disassembly for inspector UIs.
+#derive(Debug, Eq)
+pub struct Real8Inspect {
+  hex : String
+  sign : Int32
+  exp_ibm : Int32
+  exp_unbiased : Int32
+  mantissa_hex : String
+  value : Double
+}
+
+///|
+fn uint64_to_hex16(v : UInt64, nibbles : Int32) -> String {
+  let digits = "0123456789ABCDEF"
+  let sb = StringBuilder::StringBuilder(capacity=nibbles)
+  for i = nibbles - 1; i >= 0; i = i - 1 {
+    let shift = i * 4
+    let idx = ((v >> shift) & 0xFUL).to_int()
+    sb.write_char(digits[idx].unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+///|
+/// Disassembles a 64-bit IBM `REAL8` word into sign bit, Excess-64 exponent,
+/// 14-nibble hexadecimal mantissa, and decoded IEEE-754 `Double` value.
+///
+/// ```mbt check
+/// test {
+///   let info = @gdsii.inspect_real8_u64(0x4110_0000_0000_0000UL)
+///   inspect(info.exp_ibm, content="65")
+///   inspect(info.exp_unbiased, content="1")
+///   inspect(info.value, content="1")
+/// }
+/// ```
+pub fn inspect_real8_u64(bits : UInt64) -> Real8Inspect {
+  let sign = ((bits >> 63) & 1UL).to_int()
+  let exp_ibm = ((bits >> 56) & 0x7FUL).to_int()
+  let mant = bits & 0x00FF_FFFF_FFFF_FFFFUL
+  {
+    hex: uint64_to_hex16(bits, 16),
+    sign,
+    exp_ibm,
+    exp_unbiased: exp_ibm - 64,
+    mantissa_hex: uint64_to_hex16(mant, 14),
+    value: decode_real8_u64(bits),
+  }
+}
+
+///|
+/// Disassembles an 8-byte big-endian IBM `REAL8` slice into `Real8Inspect`.
+pub fn inspect_real8_bytes(bytes : BytesView) -> Real8Inspect raise GdsError {
+  if bytes.length() != 8 {
+    raise GdsError::InvalidPayloadLength(
+      "REAL8 requires 8 bytes, got " + bytes.length().to_string(),
+    )
+  }
+  let mut u = 0UL
+  for i = 0; i < 8; i = i + 1 {
+    u = (u << 8) | bytes[i].to_uint64()
+  }
+  inspect_real8_u64(u)
 }

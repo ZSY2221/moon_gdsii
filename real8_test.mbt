@@ -557,3 +557,116 @@ test "bbox empty points returns None and union preserves bounds" {
   assert_eq(u, @gdsii.BBox::new(-5.0, 0.0, 10.0, 20.0))
   assert_eq(@gdsii.BBox::new(5.0, 5.0, 2.0, 5.0).area(), 0.0)
 }
+
+///|
+test "real8 edge rounding tie-to-even, small shift, subnormal underflow, and real4 neg zero" {
+  // msb_pos = 0 -> shift = -52 < 0 in decode_real8_u64: 1 * 2^-56 * 16^1 = 2^-52
+  let small_mant = @gdsii.decode_real8_u64(0x4100_0000_0000_0001UL)
+  assert_true(small_mant > 0.0 && small_mant < 1.0e-15)
+  // Tie-to-even with exp_ibm=64, msb_pos=55 (shift=3, half=4): 0.5 has mant=0x80..00
+  // LSB of q=0 (even): rem=4 -> rounds down to 0.5; LSB of q=1 (odd): rem=4 -> rounds up
+  let tie_even = @gdsii.decode_real8_u64(0x4080_0000_0000_0004UL)
+  let tie_odd = @gdsii.decode_real8_u64(0x4080_0000_0000_000CUL)
+  assert_eq(tie_even, 0.5)
+  assert_true(tie_odd > 0.5)
+  // e_ibm = -14 -> shift_down = 56 in encode_real8_u64 (< 57), tiny value rounds to 0 or 1
+  // 2^-316 has exp2 = -316 -> k = -315 -> e = -78, sr = 3 -> e_ibm = -14, shift_down = 56
+  // sig = 2^52 -> mant = 2^52, round_shift_right_even(2^52, 56) = 0UL -> mant == 0UL
+  let exp_minus_316 = 0x2C30_0000_0000_0000UL.reinterpret_as_double()
+  assert_eq(@gdsii.encode_real8_u64(exp_minus_316), 0UL)
+  // Slightly above exact 2^-313 tie-to-even half rounds up to lowest IBM subnormal bit 1UL
+  let above_313 = 0x2C60_0000_0000_0001UL.reinterpret_as_double()
+  assert_eq(@gdsii.encode_real8_u64(above_313), 1UL)
+  // REAL4 negative zero preserves sign bit
+  let r4_nz = @gdsii.decode_real4(b"\x80\x00\x00\x00"[:])
+  assert_eq(r4_nz.reinterpret_as_uint64(), 0x8000_0000_0000_0000UL)
+}
+
+///|
+test "inspect_real8_u64 and inspect_real8_bytes expose hex and bit fields" {
+  let u1_bytes = @gdsii.encode_real8(0.001)
+  let i1 = @gdsii.inspect_real8_bytes(u1_bytes[:])
+  assert_eq(i1.sign, 0)
+  assert_eq(i1.hex.length(), 16)
+  assert_eq(i1.mantissa_hex.length(), 14)
+  assert_true((i1.value - 0.001).abs() < 1.0e-18)
+  let i_neg = @gdsii.inspect_real8_u64(0xC110_0000_0000_0000UL)
+  assert_eq(i_neg.sign, 1)
+  assert_eq(i_neg.exp_ibm, 65)
+  assert_eq(i_neg.exp_unbiased, 1)
+  assert_eq(i_neg.mantissa_hex, "10000000000000")
+  assert_eq(i_neg.value, -1.0)
+  let r_err : Result[@gdsii.Real8Inspect, @gdsii.GdsError] = Ok(
+    @gdsii.inspect_real8_bytes(b"\x41\x10\x00"[:]),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r_err is Err(@gdsii.InvalidPayloadLength(_)))
+}
+
+///|
+test "inspect_records covers all payload summaries, pagination, hex clip, and errors" {
+  let b = @buffer.Buffer()
+  // 0: Int2s <= 4
+  @gdsii.encode_record(b, Header, Int2s([600]))
+  // 1: Int2s > 4
+  @gdsii.encode_record(
+    b,
+    BgnLib,
+    Int2s([126, 12, 8, 1, 2, 3, 126, 12, 8, 1, 2, 3]),
+  )
+  // 2: Ascii
+  @gdsii.encode_record(b, LibName, Ascii("TESTLIB"))
+  // 3: Real8s len 2
+  @gdsii.encode_record(b, Units, Real8s([0.001, 1.0e-9]))
+  // 4: Real8s len 1
+  @gdsii.encode_record(b, Angle, Real8s([90.0]))
+  // 5: Real8s len 3
+  @gdsii.encode_record(b, Reserved, Real8s([1.0, 2.0, 3.0]))
+  // 6: BitArray
+  @gdsii.encode_record(b, Strans, BitArray(0x8004))
+  // 7: Xy > 0 pts (> 32 bytes for raw_hex clipping)
+  @gdsii.encode_record(b, Xy, Int4s([0, 0, 100, 0, 100, 100, 0, 100, 0, 0]))
+  // 8: Xy 0 pts
+  @gdsii.encode_record(b, Xy, Int4s([]))
+  // 9: Non-Xy Int4s <= 4
+  @gdsii.encode_record(b, Width, Int4s([180]))
+  // 10: Non-Xy Int4s > 4
+  @gdsii.encode_record(b, LinkKeys, Int4s([1, 2, 3, 4, 5]))
+  // 11: Empty
+  @gdsii.encode_record(b, EndLib, Empty)
+  // Tape zero padding + 1-byte truncated tail + bad record test separately
+  let bytes_clean = b.to_bytes()
+  let arr_padded : Array[Byte] = Array(capacity=bytes_clean.length() + 5)
+  for x in bytes_clean {
+    arr_padded.push(x)
+  }
+  arr_padded.push(b'\x00')
+  arr_padded.push(b'\x00')
+  arr_padded.push(b'\x00')
+  arr_padded.push(b'\x00')
+  arr_padded.push(b'\xFF')
+  let padded = Bytes::from_array(arr_padded)
+  let (total, page) = @gdsii.inspect_records(padded, offset=1, limit=20)
+  assert_eq(total, 12)
+  assert_eq(page.length(), 11)
+  assert_true(page[0].summary.contains("INT2s"))
+  assert_eq(page[1].summary, "\"TESTLIB\"")
+  assert_true(page[2].summary.contains("user="))
+  assert_eq(page[3].summary, "90")
+  assert_true(page[4].summary.contains("3 REAL8s"))
+  assert_eq(page[5].summary, "0x8004")
+  assert_true(page[6].summary.contains("5 pts"))
+  assert_true(page[6].raw_hex.contains("..."))
+  assert_eq(page[7].summary, "0 pts")
+  assert_true(page[8].summary.contains("180"))
+  assert_true(page[9].summary.contains("5 INT4s"))
+  assert_eq(page[10].summary, "-")
+  // Erroneous payload inside otherwise well-framed record, plus odd rec len
+  let bad = b"\x00\x06\x10\x03\x00\x01\x00\x05\x00\x02\x00"
+  let (bad_cnt, bad_recs) = @gdsii.inspect_records(bad, offset=-1, limit=0)
+  assert_eq(bad_cnt, 1)
+  assert_eq(bad_recs.length(), 0)
+  let (_, err_recs) = @gdsii.inspect_records(bad)
+  assert_true(err_recs[0].summary.contains("ERR:"))
+}

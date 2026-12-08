@@ -1,0 +1,212 @@
+///|
+test "sample_ring_oscillator is DRC-clean, audit-clean, and roundtrips cleanly" {
+  let osc = @gdsii.sample_ring_oscillator()
+  let aud = @gdsii.audit_library(osc)
+  assert_eq(aud.error_count, 0)
+  assert_eq(aud.warning_count, 0)
+  assert_eq(@gdsii.top_cells(osc), ["RING_OSC_5_TOP"])
+  let drc = @gdsii.check_drc(osc, "RING_OSC_5_TOP")
+  assert_eq(drc.rules_checked, 13)
+  assert_eq(drc.violation_count, 0)
+  let raw = @gdsii.encode_library(osc)
+  assert_eq(@gdsii.decode_bytes(raw), osc)
+  let den = @gdsii.analyze_density(osc, "RING_OSC_5_TOP")
+  assert_eq(den.layers.length(), 9)
+}
+
+///|
+test "sample_sram_4x4 reports exact deterministic spacing violations across tight array/decoder gaps" {
+  let sram = @gdsii.sample_sram_4x4()
+  let drc = @gdsii.check_drc(sram, "SRAM_4X4_TOP")
+  assert_eq(drc.violation_count, 31)
+  let mut poly_cnt = 0
+  let mut m1_cnt = 0
+  for v in drc.violations {
+    assert_eq(v.kind, @gdsii.MinSpacing)
+    if v.rule_name == "POLY.S.1" {
+      poly_cnt = poly_cnt + 1
+    } else if v.rule_name == "M1.S.1" {
+      m1_cnt = m1_cnt + 1
+    }
+  }
+  assert_eq(poly_cnt, 3)
+  assert_eq(m1_cnt, 28)
+}
+
+///|
+test "sample_cmos_nand2 detects missing M1 contact strap and under-enclosed round-cap Via1" {
+  let nand = @gdsii.sample_cmos_nand2()
+  let drc = @gdsii.check_drc(nand, "NAND2_X1")
+  assert_eq(drc.violation_count, 2)
+  assert_eq(drc.violations[0].rule_name, "CO.E.M1")
+  assert_eq(drc.violations[0].kind, @gdsii.Enclosure)
+  assert_eq(drc.violations[1].rule_name, "VIA1.E.M2")
+  assert_eq(drc.violations[1].kind, @gdsii.Enclosure)
+}
+
+///|
+test "drc MinWidth detects narrow rectangle and narrow L-shaped leg" {
+  // L-shaped polygon whose bbox is 1000x1000 while one arm is only 60 DBU wide
+  let l_shape = @gdsii.GdsElement::Boundary(
+    @gdsii.Boundary::new(7, 0, [
+      @gdsii.Point::new(0, 0),
+      @gdsii.Point::new(1000, 0),
+      @gdsii.Point::new(1000, 60),
+      @gdsii.Point::new(200, 60),
+      @gdsii.Point::new(200, 1000),
+      @gdsii.Point::new(0, 1000),
+      @gdsii.Point::new(0, 0),
+    ]),
+  )
+  let rect_thin = @gdsii.GdsElement::Boundary(
+    @gdsii.Boundary::rect(3, 0, 0, 0, 90, 500),
+  )
+  let lib = @gdsii.GdsLibrary::new("MW", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[l_shape, rect_thin]),
+  ])
+  let rep = @gdsii.check_drc(lib, "TOP", rules=[
+    @gdsii.DrcRule::new("M1.W", MinWidth, 7, 0, 80),
+    @gdsii.DrcRule::new("POLY.W", MinWidth, 3, 0, 120),
+  ])
+  assert_eq(rep.violation_count, 2)
+  assert_eq(rep.violations[0].rule_name, "M1.W")
+  assert_true((rep.violations[0].measured_dbu - 60.0).abs() < 1.0e-6)
+  assert_eq(rep.violations[1].rule_name, "POLY.W")
+  assert_true((rep.violations[1].measured_dbu - 90.0).abs() < 1.0e-6)
+}
+
+///|
+test "drc MinWidth handles diagonal non-Manhattan polygon fallback cleanly" {
+  let tri = @gdsii.GdsElement::Boundary(
+    @gdsii.Boundary::new(7, 0, [
+      @gdsii.Point::new(0, 0),
+      @gdsii.Point::new(50, 0),
+      @gdsii.Point::new(25, 100),
+      @gdsii.Point::new(0, 0),
+    ]),
+  )
+  let lib = @gdsii.GdsLibrary::new("NM", cells=[
+    @gdsii.GdsCell::new("T", elements=[tri]),
+  ])
+  let rep = @gdsii.check_drc(lib, "T", rules=[
+    @gdsii.DrcRule::new("M1.W", MinWidth, 7, 0, 80),
+  ])
+  assert_eq(rep.violation_count, 1)
+  assert_true((rep.violations[0].measured_dbu - 50.0).abs() < 1.0e-6)
+}
+
+///|
+test "drc MinSpacing detects close disjoint rectangles while ignoring touching polygons" {
+  let lib = @gdsii.GdsLibrary::new("SP", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[
+      // Pair 1: gap = 80 < 120 (violation)
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 200, 200)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 280, 0, 480, 200)),
+      // Pair 2: touching (gap = 0, same net -> clean)
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 1000, 0, 1200, 200)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 1200, 0, 1400, 200)),
+      // Pair 3: far away (gap = 520 >= 120 -> clean)
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 2000, 0, 2200, 200)),
+      // Diagonal corner spacing: dx=60, dy=80 -> dist=100 < 120 (violation)
+      @gdsii.Boundary(@gdsii.Boundary::rect(9, 0, 0, 0, 100, 100)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(9, 0, 160, 180, 260, 280)),
+    ]),
+  ])
+  let rep = @gdsii.check_drc(lib, "TOP", rules=[
+    @gdsii.DrcRule::new("M1.S", MinSpacing, 7, 0, 120),
+    @gdsii.DrcRule::new("M2.S", MinSpacing, 9, 0, 120),
+  ])
+  assert_eq(rep.violation_count, 2)
+  assert_true((rep.violations[0].measured_dbu - 80.0).abs() < 1.0e-6)
+  assert_eq(rep.violations[0].bbox, @gdsii.BBox::new(200.0, 0.0, 280.0, 200.0))
+  assert_true((rep.violations[1].measured_dbu - 100.0).abs() < 1.0e-6)
+}
+
+///|
+test "drc Enclosure checks both uncovered vias and insufficient margin" {
+  let lib = @gdsii.GdsLibrary::new("ENC", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[
+      // Via 1: completely uncovered by M1
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 0, 0, 100, 100)),
+      // Via 2: covered by M1 with only 15 DBU margin on left (< 30)
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 500, 0, 600, 100)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 485, -50, 650, 150)),
+      // Via 3: enclosed by an L-shaped M1 PATH with >= 50 DBU margin -> clean
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 1200, 50, 1300, 150)),
+      @gdsii.Path(
+        @gdsii.Path::new(
+          7,
+          0,
+          [
+            @gdsii.Point::new(1100, 100),
+            @gdsii.Point::new(1250, 100),
+            @gdsii.Point::new(1250, 500),
+          ],
+          width=220,
+          path_type=2,
+        ),
+      ),
+    ]),
+  ])
+  let rep = @gdsii.check_drc(lib, "TOP", rules=[
+    @gdsii.DrcRule::new(
+      "V1.E.M1",
+      Enclosure,
+      8,
+      0,
+      30,
+      enclosing_layer=7,
+      enclosing_datatype=0,
+    ),
+  ])
+  assert_eq(rep.violation_count, 2)
+  assert_true((rep.violations[0].measured_dbu - 0.0).abs() < 1.0e-6)
+  assert_true((rep.violations[1].measured_dbu - 15.0).abs() < 1.0e-6)
+}
+
+///|
+test "drc Enclosure catches via sitting in empty notch of L-shaped metal and handles empty/small rules" {
+  let lib = @gdsii.GdsLibrary::new("NOTCH", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[
+      // L-shaped M1 covering left (0..200, 0..1000) and bottom (0..1000, 0..200)
+      @gdsii.Path(
+        @gdsii.Path::new(
+          7,
+          0,
+          [
+            @gdsii.Point::new(100, 900),
+            @gdsii.Point::new(100, 100),
+            @gdsii.Point::new(900, 100),
+          ],
+          width=200,
+          path_type=2,
+        ),
+      ),
+      // Via sitting in the empty notch (500..600, 500..600): inside M1 bbox, outside M1 polygon
+      @gdsii.GdsElement::Boundary(
+        @gdsii.Boundary::rect(8, 0, 500, 500, 600, 600),
+      ),
+      // Small spacing pair for thresh < 50 cell_sz fallback
+      @gdsii.GdsElement::Boundary(@gdsii.Boundary::rect(9, 0, 0, 0, 100, 100)),
+      @gdsii.GdsElement::Boundary(@gdsii.Boundary::rect(9, 0, 110, 0, 210, 100)),
+    ]),
+  ])
+  let rep = @gdsii.check_drc(lib, "TOP", rules=[
+    @gdsii.DrcRule::new(
+      "V1.E.M1.NOTCH",
+      Enclosure,
+      8,
+      0,
+      30,
+      enclosing_layer=7,
+      enclosing_datatype=0,
+    ),
+    @gdsii.DrcRule::new("M2.S.SMALL", MinSpacing, 9, 0, 20),
+    @gdsii.DrcRule::new("EMPTY.W", MinWidth, 99, 0, 100),
+  ])
+  assert_eq(rep.violation_count, 2)
+  assert_eq(rep.violations[0].rule_name, "V1.E.M1.NOTCH")
+  assert_true((rep.violations[0].measured_dbu - 0.0).abs() < 1.0e-6)
+  assert_eq(rep.violations[1].rule_name, "M2.S.SMALL")
+  assert_true((rep.violations[1].measured_dbu - 10.0).abs() < 1.0e-6)
+}

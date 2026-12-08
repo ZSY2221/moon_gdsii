@@ -596,3 +596,150 @@ pub fn scan_chunks(
   scanner.finish()
   idx
 }
+
+///|
+/// Bounded record summary emitted by `inspect_records` for binary stream inspection.
+#derive(Debug, Eq)
+pub struct RecordSummary {
+  index : Int32
+  byte_offset : Int32
+  byte_len : Int32
+  record_type : String
+  data_type : String
+  summary : String
+  raw_hex : String
+}
+
+///|
+fn bytes_to_hex(data : BytesView, max_bytes : Int32) -> String {
+  let hex_chars = "0123456789ABCDEF"
+  let limit = if data.length() < max_bytes { data.length() } else { max_bytes }
+  let sb = StringBuilder::StringBuilder(capacity=limit * 3)
+  for i = 0; i < limit; i = i + 1 {
+    if i > 0 {
+      sb.write_char(' ')
+    }
+    let b = data[i].to_int()
+    sb.write_char(hex_chars[(b >> 4) & 0xF].unsafe_to_char())
+    sb.write_char(hex_chars[b & 0xF].unsafe_to_char())
+  }
+  if data.length() > max_bytes {
+    sb.write_string(" ...")
+  }
+  sb.to_string()
+}
+
+///|
+fn summarize_payload(rec : Record) -> String {
+  match rec.payload {
+    Empty => "-"
+    BitArray(b) => {
+      let mut s = "0x"
+      let hex_chars = "0123456789ABCDEF"
+      for shift in [12, 8, 4, 0] {
+        s = s + hex_chars[(b >> shift) & 0xF].unsafe_to_char().to_string()
+      }
+      s
+    }
+    Int2s(xs) =>
+      if xs.length() <= 4 {
+        @debug.to_string(xs)
+      } else {
+        "[" + xs.length().to_string() + " INT2s]"
+      }
+    Int4s(xs) =>
+      if rec.record_type == Xy {
+        let pts = xs.length() / 2
+        if pts > 0 {
+          pts.to_string() +
+          " pts [(" +
+          xs[0].to_string() +
+          "," +
+          xs[1].to_string() +
+          ")..]"
+        } else {
+          "0 pts"
+        }
+      } else if xs.length() <= 4 {
+        @debug.to_string(xs)
+      } else {
+        "[" + xs.length().to_string() + " INT4s]"
+      }
+    Real8s(xs) =>
+      if xs.length() == 2 {
+        "user=" + xs[0].to_string() + ", m=" + xs[1].to_string()
+      } else if xs.length() == 1 {
+        xs[0].to_string()
+      } else {
+        "[" + xs.length().to_string() + " REAL8s]"
+      }
+    Ascii(s) => "\"" + s + "\""
+  }
+}
+
+///|
+/// Scans raw GDSII bytes (tolerating truncated tails safely) and returns
+/// `(total_records_seen, paginated_summaries)` with `offset` and `limit`.
+pub fn inspect_records(
+  data : Bytes,
+  offset~ : Int32 = 0,
+  limit~ : Int32 = 256,
+) -> (Int32, Array[RecordSummary]) {
+  let out : Array[RecordSummary] = []
+  let n = data.length()
+  let mut pos = 0
+  let mut idx = 0
+  let mut seen_endlib = false
+  let start_idx = if offset > 0 { offset } else { 0 }
+  let max_items = if limit > 0 { limit } else { 0 }
+  while pos < n {
+    let rem = n - pos
+    if rem < 2 {
+      break
+    }
+    let rec_len = (data[pos].to_int() << 8) | data[pos + 1].to_int()
+    if rec_len == 0 && seen_endlib {
+      pos = pos + 2
+      continue
+    }
+    if rem < 4 || rec_len < 4 || rec_len % 2 != 0 || rem < rec_len {
+      break
+    }
+    let rt = RecordType::from_code(data[pos + 2].to_int())
+    let dt = DataType::from_code(data[pos + 3].to_int())
+    let body = data[pos + 4:pos + rec_len]
+    let payload_res : Result[RecordPayload, GdsError] = Ok(
+      decode_payload(dt, body),
+    ) catch {
+      e => Err(e)
+    }
+    if idx >= start_idx && out.length() < max_items {
+      let summary = match payload_res {
+        Ok(pl) =>
+          summarize_payload({
+            record_type: rt,
+            data_type: dt,
+            payload: pl,
+            byte_offset: pos,
+            raw_length: rec_len,
+          })
+        Err(e) => "ERR: " + e.to_string()
+      }
+      out.push({
+        index: idx,
+        byte_offset: pos,
+        byte_len: rec_len,
+        record_type: @debug.to_string(rt),
+        data_type: @debug.to_string(dt),
+        summary,
+        raw_hex: bytes_to_hex(data[pos:pos + rec_len], 32),
+      })
+    }
+    if rt == EndLib {
+      seen_endlib = true
+    }
+    pos = pos + rec_len
+    idx = idx + 1
+  }
+  (idx, out)
+}

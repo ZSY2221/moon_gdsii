@@ -13,3 +13,4 @@ deliverables/
 *.log
 .moon_coverage*
 uncovered.log
+tools/screenshots/

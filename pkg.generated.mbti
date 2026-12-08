@@ -15,6 +15,8 @@ pub fn audit_library(GdsLibrary, grid_dbu? : Int32) -> AuditReport
 
 pub fn build_cell_dag(GdsLibrary) -> CellDag
 
+pub fn check_drc(GdsLibrary, String, rules? : Array[DrcRule]) -> DrcReport raise GdsError
+
 pub fn clip_flattened_to_library(FlattenedCell, Double, Double, lib_name? : String, clip_bbox? : BBox?) -> GdsLibrary
 
 pub fn decode_bytes(Bytes) -> GdsLibrary raise GdsError
@@ -26,6 +28,8 @@ pub fn decode_real4(BytesView) -> Double raise GdsError
 pub fn decode_real8(BytesView) -> Double raise GdsError
 
 pub fn decode_real8_u64(UInt64) -> Double
+
+pub fn default_cmos_drc_rules() -> Array[DrcRule]
 
 pub fn encode_library(GdsLibrary) -> Bytes raise GdsError
 
@@ -41,6 +45,12 @@ pub fn find_cycles(GdsLibrary) -> Array[Array[String]]
 
 pub fn flatten_cell(GdsLibrary, String, options? : FlattenOptions) -> FlattenedCell raise GdsError
 
+pub fn inspect_real8_bytes(BytesView) -> Real8Inspect raise GdsError
+
+pub fn inspect_real8_u64(UInt64) -> Real8Inspect
+
+pub fn inspect_records(Bytes, offset? : Int32, limit? : Int32) -> (Int32, Array[RecordSummary])
+
 pub fn path_to_polygon(Path, round_segments? : Int32) -> Array[PointF]
 
 pub fn polygon_area(Array[PointF]) -> Double
@@ -50,6 +60,8 @@ pub fn polygon_bbox(Array[PointF]) -> BBox?
 pub fn sample_audit_defects() -> Bytes raise GdsError
 
 pub fn sample_cmos_nand2() -> GdsLibrary
+
+pub fn sample_ring_oscillator() -> GdsLibrary
 
 pub fn sample_sram_4x4() -> GdsLibrary
 
@@ -189,6 +201,47 @@ pub struct DensityReport {
 }
 
 #derive(Eq, @debug.Debug)
+pub struct DrcReport {
+  cell_name : String
+  rules_checked : Int32
+  violation_count : Int32
+  violations : Array[DrcViolation]
+}
+
+#derive(Eq, @debug.Debug)
+pub struct DrcRule {
+  rule_name : String
+  kind : DrcRuleKind
+  layer : Int32
+  datatype : Int32
+  enclosing_layer : Int32
+  enclosing_datatype : Int32
+  threshold_dbu : Int32
+  message : String
+}
+pub fn DrcRule::new(String, DrcRuleKind, Int32, Int32, Int32, enclosing_layer? : Int32, enclosing_datatype? : Int32, message? : String) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DrcRuleKind {
+  MinWidth
+  MinSpacing
+  Enclosure
+}
+
+#derive(Eq, @debug.Debug)
+pub struct DrcViolation {
+  rule_name : String
+  kind : DrcRuleKind
+  layer : Int32
+  datatype : Int32
+  measured_dbu : Double
+  threshold_dbu : Int32
+  bbox : BBox
+  poly_indices : Array[Int32]
+  message : String
+}
+
+#derive(Eq, @debug.Debug)
 pub struct FlatPolygon {
   layer : Int32
   datatype : Int32
@@ -320,6 +373,16 @@ pub struct Property {
 pub fn Property::new(Int32, String) -> Self
 
 #derive(Eq, @debug.Debug)
+pub struct Real8Inspect {
+  hex : String
+  sign : Int32
+  exp_ibm : Int32
+  exp_unbiased : Int32
+  mantissa_hex : String
+  value : Double
+}
+
+#derive(Eq, @debug.Debug)
 pub struct Record {
   record_type : RecordType
   data_type : DataType
@@ -336,6 +399,17 @@ pub(all) enum RecordPayload {
   Int4s(Array[Int32])
   Real8s(Array[Double])
   Ascii(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub struct RecordSummary {
+  index : Int32
+  byte_offset : Int32
+  byte_len : Int32
+  record_type : String
+  data_type : String
+  summary : String
+  raw_hex : String
 }
 
 #derive(Eq, @debug.Debug)

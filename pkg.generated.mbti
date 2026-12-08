@@ -7,6 +7,10 @@ import {
 }
 
 // Values
+pub fn decode_bytes(Bytes) -> GdsLibrary raise GdsError
+
+pub fn decode_chunks(Array[Bytes]) -> GdsLibrary raise GdsError
+
 pub fn decode_real4(BytesView) -> Double raise GdsError
 
 pub fn decode_real8(BytesView) -> Double raise GdsError
@@ -20,6 +24,8 @@ pub fn encode_real8_u64(Double) -> UInt64 raise GdsError
 pub fn encode_record(@buffer.Buffer, RecordType, RecordPayload) -> Unit raise GdsError
 
 pub fn scan_chunks(Array[Bytes], (Int32, Record) -> Unit) -> Int32 raise GdsError
+
+pub fn scan_stream_stats(Array[Bytes]) -> StreamStats raise GdsError
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -311,6 +317,20 @@ pub fn StreamScanner::feed(Self, BytesView) -> Unit
 pub fn StreamScanner::finish(Self) -> Unit raise GdsError
 pub fn StreamScanner::new() -> Self
 pub fn StreamScanner::next_record(Self) -> Record? raise GdsError
+
+#derive(Eq, @debug.Debug)
+pub struct StreamStats {
+  record_count : Int32
+  cell_count : Int32
+  boundary_count : Int32
+  path_count : Int32
+  sref_count : Int32
+  aref_count : Int32
+  text_count : Int32
+  box_count : Int32
+  node_count : Int32
+  layers : Array[(Int32, Int32)]
+}
 
 #derive(Eq, @debug.Debug)
 pub struct Text {

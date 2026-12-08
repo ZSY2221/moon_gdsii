@@ -31,7 +31,17 @@ fn summarize_lib(label : String, lib : @gdsii.GdsLibrary) -> Unit {
   match den_res {
     Err(e) => println("Density skipped: " + e.to_string())
     Ok(den) => {
-      println("Chip area (um^2): " + den.chip_area_um2.to_string())
+      println(
+        "Chip area (um^2): " +
+        den.chip_area_um2.to_string() +
+        " | Single-layer CMP range: " +
+        (den.min_tile_density * 100.0).to_string() +
+        "%.." +
+        (den.max_tile_density * 100.0).to_string() +
+        "% (window=" +
+        den.cmp_window_pass.to_string() +
+        ")",
+      )
       for l in den.layers {
         println(
           "  Layer (" +
@@ -48,6 +58,31 @@ fn summarize_lib(label : String, lib : @gdsii.GdsLibrary) -> Unit {
         )
       }
     }
+  }
+  let nl_res : Result[@gdsii.NetlistReport, @gdsii.GdsError] = Ok(
+    @gdsii.extract_nets(lib, top),
+  ) catch {
+    e => Err(e)
+  }
+  if nl_res is Ok(nl) {
+    let names = nl.nets.map(fn(n) { n.name }).join(", ")
+    println("Nets (" + nl.net_count.to_string() + "): " + names)
+  }
+  let mos_res : Result[@gdsii.MosReport, @gdsii.GdsError] = Ok(
+    @gdsii.extract_mos_gates(lib, top),
+  ) catch {
+    e => Err(e)
+  }
+  if mos_res is Ok(mos) {
+    println(
+      "MOS Channels (Active & Poly): total=" +
+      mos.gate_count.to_string() +
+      " (PMOS=" +
+      mos.pmos_count.to_string() +
+      ", NMOS=" +
+      mos.nmos_count.to_string() +
+      ")",
+    )
   }
   let drc_res : Result[@gdsii.DrcReport, @gdsii.GdsError] = Ok(
     @gdsii.check_drc(lib, top),
@@ -109,6 +144,24 @@ fn main {
     )
     for iss in aud.issues {
       println("  [" + iss.code + "] " + iss.cell_name + ": " + iss.message)
+    }
+    let def_lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+      @gdsii.decode_bytes(defect_bytes),
+    ) catch {
+      e => Err(e)
+    }
+    if def_lib_res is Ok(def_lib) {
+      let drc_res : Result[@gdsii.DrcReport, @gdsii.GdsError] = Ok(
+        @gdsii.check_drc(def_lib, "DEFECTIVE_TOP"),
+      ) catch {
+        e => Err(e)
+      }
+      if drc_res is Ok(drc) {
+        println("Defects DRC violations: " + drc.violation_count.to_string())
+        for v in drc.violations {
+          println("  [" + v.rule_name + "] " + v.message)
+        }
+      }
     }
   }
 }

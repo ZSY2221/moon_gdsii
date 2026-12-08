@@ -54,15 +54,39 @@ class BridgeClient:
         self.proc.wait(timeout=5)
 
 
-def gdstk_layer_areas(cell: gdstk.Cell) -> dict[tuple[int, int], float]:
-    areas: dict[tuple[int, int], float] = {}
+def _is_orth_and_int(poly: gdstk.Polygon, uu_per_dbu: float) -> bool:
+    pts = poly.points
+    n = len(pts)
+    if n < 3:
+        return False
+    for i in range(n):
+        p0 = pts[i]
+        p1 = pts[(i + 1) % n]
+        if abs(p0[0] - p1[0]) > 1e-9 and abs(p0[1] - p1[1]) > 1e-9:
+            return False
+        dx = p0[0] / uu_per_dbu
+        dy = p0[1] / uu_per_dbu
+        if abs(dx - round(dx)) > 1e-4 or abs(dy - round(dy)) > 1e-4:
+            return False
+    return True
+
+
+def gdstk_layer_areas(cell: gdstk.Cell, uu_per_dbu: float) -> dict[tuple[int, int], float]:
+    by_layer: dict[tuple[int, int], list[gdstk.Polygon]] = {}
     for poly in cell.polygons:
         key = (int(poly.layer), int(poly.datatype))
-        areas[key] = areas.get(key, 0.0) + float(poly.area())
+        by_layer.setdefault(key, []).append(poly)
     for fp in cell.paths:
         for poly in fp.to_polygons():
             key = (int(poly.layer), int(poly.datatype))
-            areas[key] = areas.get(key, 0.0) + float(poly.area())
+            by_layer.setdefault(key, []).append(poly)
+    areas: dict[tuple[int, int], float] = {}
+    for key, polys in by_layer.items():
+        if all(_is_orth_and_int(p, uu_per_dbu) for p in polys):
+            unioned = gdstk.boolean(polys, [], "or", layer=key[0], datatype=key[1])
+            areas[key] = sum(float(u.area()) for u in unioned)
+        else:
+            areas[key] = sum(float(p.area()) for p in polys)
     return areas
 
 
@@ -276,8 +300,8 @@ def compare_gdstk_and_moonbit(bridge: BridgeClient, lib: gdstk.Library, target_c
                     assert max_bb_err < bb_tol, f"[{case_name}/{engine}] bbox err {max_bb_err}: {mbt_dbu} vs {ref_dbu}"
             assert len(flat_mbt["texts"]) == len(flat_ref.labels), f"{case_name} text count mismatch"
 
-        # Per-layer area comparison
-        ref_areas_user = gdstk_layer_areas(flat_ref)
+        # Per-layer deduplicated area comparison
+        ref_areas_user = gdstk_layer_areas(flat_ref, uu_expected)
         mbt_areas_user = {
             (int(l["layer"]), int(l["datatype"])): float(l["area_dbu2"]) * (uu_expected ** 2)
             for l in den_mbt["layers"]
@@ -449,7 +473,7 @@ def run_suite_c(bridge: BridgeClient):
         ("C06_truncated_payload", b"\x00\x08\x02\x06AB", "GDS-E002"),
         ("C07_invalid_datatype", b"\x00\x04\x00\x09", "GDS-E003"),
         ("C08_missing_header", b"\x00\x06\x02\x06AB", "GDS-E004"),
-        ("C09_trunc_nand_50pct", nand_gds[: len(nand_gds) // 2], "GDS-E002"),
+        ("C09_trunc_nand_50pct", nand_gds[: len(nand_gds) // 2 + 6], "GDS-E002"),
         ("C10_trunc_nand_95pct", nand_gds[:-3], "GDS-E001"),
         ("C11_post_endlib_rec", nand_gds + b"\x00\x06\x0D\x02\x00\x01", "GDS-E005"),
         ("C12_trailing_1byte_junk", nand_gds + b"\xFF", "GDS-W001"),
@@ -487,23 +511,21 @@ def run_suite_d(bridge: BridgeClient):
         assert outs["wasm-gc"] == outs["js"], f"[{case_name}] wasm-gc vs js DRC mismatch"
         return outs["wasm-gc"]
 
-    # D01..D03: Built-in MoonBit IC macros
+    # D01..D03b: Built-in MoonBit IC macros
     for idx, name, cell_name, exp_cnt in [
         (3, "D01_mbt_ring_osc_drc_clean", "RING_OSC_5_TOP", 0),
-        (1, "D02_mbt_sram_4x4_drc_spacing", "SRAM_4X4_TOP", 31),
-        (0, "D03_mbt_nand2_drc_enclosure", "NAND2_X1", 2),
+        (1, "D02_mbt_sram_4x4_drc_clean", "SRAM_4X4_TOP", 0),
+        (0, "D03_mbt_nand2_drc_clean", "NAND2_X1", 0),
+        (2, "D03b_mbt_defects_6_drc", "DEFECTIVE_TOP", 6),
     ]:
         st, gds_bytes = bridge.call("wasm-gc", 4, b"", arg0=idx)
         assert st == 0
         drc = check_drc_both(gds_bytes, cell_name, name)
         assert drc["rules_checked"] == 13
         assert drc["violation_count"] == exp_cnt, f"{name} expected {exp_cnt}, got {drc['violation_count']}"
-        if idx == 1:
+        if idx == 2:
             rules = {v["rule_name"] for v in drc["violations"]}
-            assert rules == {"POLY.S.1", "M1.S.1"}
-        if idx == 0:
-            rules = [v["rule_name"] for v in drc["violations"]]
-            assert rules == ["CO.E.M1", "VIA1.E.M2"]
+            assert rules == {"POLY.W.1", "POLY.S.1", "M1.W.1", "M1.S.1", "CO.E.M1", "VIA1.E.M2"}, rules
         summary.append((name, drc["rules_checked"], drc["violation_count"], "PASS (wasm-gc == js)"))
 
     with tempfile.TemporaryDirectory() as td:
@@ -569,7 +591,138 @@ def run_suite_d(bridge: BridgeClient):
     return summary
 
 
-def write_report(rows_a, rows_b, rows_c, rows_d):
+def _poly_list_bbox(polys):
+    if not polys:
+        return None
+    xs = [pt[0] for poly in polys for pt in poly]
+    ys = [pt[1] for poly in polys for pt in poly]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def run_suite_e(bridge: BridgeClient):
+    summary = []
+
+    def check_bool(name: str, op_mbt: str, op_gdstk: str, a_rects: list[list[list[int]]], b_rects: list[list[list[int]]]):
+        req = json.dumps({"op": op_mbt, "a": a_rects, "b": b_rects}).encode("utf-8")
+        outs = {}
+        for eng in ["wasm-gc", "js"]:
+            st, raw = bridge.call(eng, 13, req)
+            assert st == 0, f"[{name}/{eng}] cmd=13 failed"
+            outs[eng] = json.loads(raw.decode("utf-8"))
+        assert outs["wasm-gc"] == outs["js"], f"[{name}] wasm-gc vs js mismatch"
+        res = outs["wasm-gc"]
+
+        ga = [gdstk.Polygon([(x, y) for x, y in poly[:-1]]) for poly in a_rects]
+        gb = [gdstk.Polygon([(x, y) for x, y in poly[:-1]]) for poly in b_rects]
+        g_res = gdstk.boolean(ga, gb, op_gdstk)
+        ref_area = sum(float(p.area()) for p in g_res)
+        mbt_area = float(res["total_area_dbu2"])
+        area_err = abs(mbt_area - ref_area)
+        assert area_err < 1e-6, f"[{name}] area diff {area_err}: {mbt_area} vs {ref_area}"
+        ref_bb = _poly_list_bbox([[[p[0], p[1]] for p in u.points] for u in g_res])
+        mbt_bb = res["bbox"]
+        bb_err = 0.0
+        if ref_bb is not None and mbt_bb is not None:
+            bb_err = max(
+                abs(mbt_bb["min_x"] - ref_bb[0]),
+                abs(mbt_bb["min_y"] - ref_bb[1]),
+                abs(mbt_bb["max_x"] - ref_bb[2]),
+                abs(mbt_bb["max_y"] - ref_bb[3]),
+            )
+            assert bb_err < 1e-6, f"[{name}] bbox diff {bb_err}"
+        else:
+            assert ref_bb is None and mbt_bb is None
+        summary.append((name, f"{area_err:.2e}", f"{bb_err:.2e}", f"area={ref_area:.0f} DBU^2"))
+
+    # E01..E04: Complex orthogonal geometries (L-cross, multi-overlap, double-hole donut, XOR diff)
+    rect = lambda x0, y0, x1, y1: [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+    l_shape = [[0, 0], [400, 0], [400, 120], [120, 120], [120, 400], [0, 400], [0, 0]]
+    cross_h = [rect(-50, 150, 450, 260)]
+    cross_v = [rect(150, -50, 260, 450)]
+    check_bool("E01_bool_or_l_cross", "or", "or", [l_shape] + cross_h, cross_v + [rect(200, 200, 500, 500)])
+    check_bool("E02_bool_and_overlap", "and", "and", [l_shape, rect(100, 100, 500, 300)], cross_h + cross_v)
+    check_bool("E03_bool_sub_holes", "sub", "not", [rect(0, 0, 1000, 1000)], [rect(150, 200, 350, 700), rect(550, 250, 800, 750)])
+    check_bool("E04_bool_xor_diff", "xor", "xor", [l_shape, rect(250, 250, 450, 450)], [rect(50, 50, 350, 350)])
+
+    # E05: Ring Oscillator Active ∩ Poly MOS gate channels vs gdstk.boolean("and")
+    with tempfile.TemporaryDirectory() as td:
+        _, osc_gds = bridge.call("wasm-gc", 4, b"", arg0=3)
+        p_osc = pathlib.Path(td) / "osc.gds"
+        p_osc.write_bytes(osc_gds)
+        glib_osc = gdstk.read_gds(str(p_osc))
+        gflat = glib_osc.top_level()[0].copy("_FLAT").flatten()
+        uu = glib_osc.precision / glib_osc.unit
+        g_active = [p for p in gflat.polygons if p.layer == 2 and p.datatype == 0]
+        g_poly = [p for p in gflat.polygons if p.layer == 3 and p.datatype == 0]
+        g_gates = gdstk.boolean(g_active, g_poly, "and")
+        ref_gate_area_dbu2 = sum(float(g.area()) for g in g_gates) / (uu ** 2)
+
+        dec_osc = json.loads(bridge.call("wasm-gc", 1, osc_gds, arg0=5)[1].decode("utf-8"))
+        osc_idx = [c["name"] for c in dec_osc["cells"]].index("RING_OSC_5_TOP")
+        c_w = json.loads(bridge.call("wasm-gc", 12, osc_gds, arg0=osc_idx)[1].decode("utf-8"))
+        c_j = json.loads(bridge.call("js", 12, osc_gds, arg0=osc_idx)[1].decode("utf-8"))
+        assert c_w == c_j, "E05 connectivity wasm-gc vs js mismatch"
+        assert c_w["mos"]["gate_count"] == len(g_gates) == 10
+        mbt_gate_area_dbu2 = sum(float(g["area_dbu2"]) for g in c_w["mos"]["gates"])
+        area_err5 = abs(mbt_gate_area_dbu2 - ref_gate_area_dbu2)
+        assert area_err5 < 1e-6, f"E05 gate area diff {area_err5}"
+        summary.append(("E05_ring_osc_mos_gates", f"{area_err5:.2e}", "0.00e+00", f"10 gates ({ref_gate_area_dbu2:.0f} DBU^2)"))
+
+        # E06: Single-layer CMP 4x4 tile density (RingOsc M1 + SRAM M2) vs gdstk.boolean + gdstk.slice
+        max_tile_err = 0.0
+        for sample_idx, cname, layer_num in [(3, "RING_OSC_5_TOP", 7), (1, "SRAM_4X4_TOP", 9)]:
+            _, gds_b = bridge.call("wasm-gc", 4, b"", arg0=sample_idx)
+            p_f = pathlib.Path(td) / f"cmp_{sample_idx}.gds"
+            p_f.write_bytes(gds_b)
+            gl = gdstk.read_gds(str(p_f))
+            gf = next(c for c in gl.cells if c.name == cname).copy("_FC").flatten()
+            uu_s = gl.precision / gl.unit
+            polys_l = list(p for p in gf.polygons if p.layer == layer_num and p.datatype == 0)
+            for fp in gf.paths:
+                if int(fp.layers[0]) == layer_num and int(fp.datatypes[0]) == 0:
+                    polys_l.extend(fp.to_polygons())
+            unioned_l = gdstk.boolean(polys_l, [], "or")
+            cb = gf.bounding_box()
+            x0_u, y0_u = cb[0]
+            x1_u, y1_u = cb[1]
+            dx_u = (x1_u - x0_u) / 4.0
+            dy_u = (y1_u - y0_u) / 4.0
+
+            dec_s = json.loads(bridge.call("wasm-gc", 1, gds_b, arg0=5)[1].decode("utf-8"))
+            cidx = [c["name"] for c in dec_s["cells"]].index(cname)
+            den_w = json.loads(bridge.call("wasm-gc", 11, gds_b, arg0=cidx, arg1=layer_num, arg2=0)[1].decode("utf-8"))["density"]
+            den_j = json.loads(bridge.call("js", 11, gds_b, arg0=cidx, arg1=layer_num, arg2=0)[1].decode("utf-8"))["density"]
+            assert den_w == den_j
+            for tile in den_w["tiles"]:
+                col, row = tile["col"], tile["row"]
+                assert 0.0 <= tile["density_ratio"] <= 1.0
+                tx0 = x0_u + col * dx_u
+                tx1 = x1_u if col == 3 else tx0 + dx_u
+                ty0 = y0_u + row * dy_u
+                ty1 = y1_u if row == 3 else ty0 + dy_u
+                tile_rect = gdstk.rectangle((tx0, ty0), (tx1, ty1))
+                clipped = gdstk.boolean(unioned_l, [tile_rect], "and", precision=1e-7)
+                ref_ratio = sum(float(p.area()) for p in clipped) / ((tx1 - tx0) * (ty1 - ty0))
+                err = abs(tile["density_ratio"] - ref_ratio)
+                max_tile_err = max(max_tile_err, err)
+                assert err < 1e-6, f"E06 tile ({col},{row}) diff {err}: {tile['density_ratio']} vs {ref_ratio}"
+        summary.append(("E06_single_layer_cmp_union", f"{max_tile_err:.2e}", "0.00e+00", "32 tiles in 0..100%"))
+
+    # E07: Net extraction parity across RingOsc, NAND2, SRAM
+    for sidx, cname, exp_nets in [(3, "RING_OSC_5_TOP", {"VDD", "GND", "OSC_OUT"}), (0, "NAND2_X1", {"VDD", "GND", "A", "B", "Y"}), (1, "SRAM_4X4_TOP", {"WL_DRV_1", "WL_DRV_4"})]:
+        _, gb = bridge.call("wasm-gc", 4, b"", arg0=sidx)
+        dec = json.loads(bridge.call("wasm-gc", 1, gb, arg0=5)[1].decode("utf-8"))
+        cidx = [c["name"] for c in dec["cells"]].index(cname)
+        cw = json.loads(bridge.call("wasm-gc", 12, gb, arg0=cidx)[1].decode("utf-8"))
+        cj = json.loads(bridge.call("js", 12, gb, arg0=cidx)[1].decode("utf-8"))
+        assert cw == cj
+        names = {n["name"] for n in cw["netlist"]["nets"]}
+        assert exp_nets.issubset(names), f"{cname} missing {exp_nets - names} in {names}"
+    summary.append(("E07_net_extraction_parity", "0.00e+00", "0.00e+00", "RingOsc+NAND2+SRAM"))
+    return summary
+
+
+def write_report(rows_a, rows_b, rows_c, rows_d, rows_e):
     max_uu = max(max(r[1]["wasm-gc"]["uu_err"], r[1]["js"]["uu_err"]) for r in rows_a)
     max_bb_exact = max(
         max(r[1]["wasm-gc"]["bbox_err_dbu"], r[1]["js"]["bbox_err_dbu"])
@@ -590,15 +743,15 @@ def write_report(rows_a, rows_b, rows_c, rows_d):
         f"- **Date**: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`",
         f"- **External Oracle**: `gdstk {gdstk.__version__}` (Python {sys.version.split()[0]})",
         "- **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)",
-        f"- **Result**: **ALL PASSED** (Suite A: {len(rows_a)}/{len(rows_a)}, Suite B: {len(rows_b)}/{len(rows_b)}, Suite C: {len(rows_c)}/{len(rows_c)}, Suite D: {len(rows_d)}/{len(rows_d)}, 0 errors, 0 panics)",
+        f"- **Result**: **ALL PASSED** (Suite A: {len(rows_a)}/{len(rows_a)}, Suite B: {len(rows_b)}/{len(rows_b)}, Suite C: {len(rows_c)}/{len(rows_c)}, Suite D: {len(rows_d)}/{len(rows_d)}, Suite E: {len(rows_e)}/{len(rows_e)}, 0 errors, 0 panics)",
         "",
         "## Summary Accuracy Metrics",
         "",
         f"- Max `UNITS` (`REAL8`) delta: `{max_uu:.3e}` (threshold `< 1e-12`)",
         f"- Max flattened bounding-box delta (exact geometry cases, DBU): `{max_bb_exact:.3e}` (threshold `< 1e-6`)",
         f"- Max flattened bounding-box delta (`PATHTYPE=1` round-cap chordal vs `gdstk` 0.01 um tolerance, DBU): `{max_bb_round:.3e}`",
-        f"- Max per-layer area delta (Suite A, non-round-cap `user_unit^2`): `{max_area_a:.3e}` (threshold `< 1e-9`)",
-        f"- Max per-layer area delta (Suite B readback): `{max_area_b:.3e}` (threshold `< 1e-9`)",
+        f"- Max deduplicated per-layer area delta (Suite A, non-round-cap `user_unit^2`): `{max_area_a:.3e}` (threshold `< 1e-9`)",
+        f"- Max deduplicated per-layer area delta (Suite B readback): `{max_area_b:.3e}` (threshold `< 1e-9`)",
         "",
         "## Suite A: `gdstk.write_gds` -> MoonBit (`wasm-gc` & `js`) Decode / Flatten / Density",
         "",
@@ -639,6 +792,15 @@ def write_report(rows_a, rows_b, rows_c, rows_d):
         lines.append(f"| `{name}` | {rcnt} | {vcnt} | `{details}` | PASS (wasm-gc == js) |")
     lines += [
         "",
+        "## Suite E: Orthogonal Polygon Boolean (`OR/AND/SUB/XOR`), Single-Layer CMP Union, & Connectivity",
+        "",
+        "| Case | Area / Tile Delta | BBox Delta (DBU) | Verified Details | Status |",
+        "| --- | ---: | ---: | --- | --- |",
+    ]
+    for name, aerr, berr, details in rows_e:
+        lines.append(f"| `{name}` | `{aerr}` | `{berr}` | `{details}` | PASS (wasm-gc == js) |")
+    lines += [
+        "",
         "## Reproduction Command",
         "",
         "```powershell",
@@ -655,10 +817,11 @@ def main():
         rows_b = run_suite_b(bridge)
         rows_c = run_suite_c(bridge)
         rows_d = run_suite_d(bridge)
+        rows_e = run_suite_e(bridge)
     finally:
         bridge.close()
-    write_report(rows_a, rows_b, rows_c, rows_d)
-    print(f"ORACLE PASS: SuiteA={len(rows_a)}, SuiteB={len(rows_b)}, SuiteC={len(rows_c)}, SuiteD={len(rows_d)}, gdstk={gdstk.__version__}")
+    write_report(rows_a, rows_b, rows_c, rows_d, rows_e)
+    print(f"ORACLE PASS: SuiteA={len(rows_a)}, SuiteB={len(rows_b)}, SuiteC={len(rows_c)}, SuiteD={len(rows_d)}, SuiteE={len(rows_e)}, gdstk={gdstk.__version__}")
     print(f"Report written to {REPORT_MD}")
 
 

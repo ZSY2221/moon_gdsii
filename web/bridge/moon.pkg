@@ -1,0 +1,17 @@
+import {
+  "ZSY2221/gdsii",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+}
+
+options(
+  link: {
+    "wasm-gc": {
+      "exports": [ "reset_in", "push_in", "run_cmd", "out_len", "out_byte" ],
+    },
+    "js": {
+      "exports": [ "reset_in", "push_in", "run_cmd", "out_len", "out_byte" ],
+      "format": "esm",
+    },
+  },
+)

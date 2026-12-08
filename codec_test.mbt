@@ -471,3 +471,227 @@ test "encode rejects invalid units, non-positive magnification, non-finite angle
   }
   assert_true(r5 is Err(@gdsii.InvalidGeometry(_)))
 }
+
+///|
+fn wrap_lib_header(b : @buffer.Buffer) -> Unit raise @gdsii.GdsError {
+  @gdsii.encode_record(b, Header, Int2s([600]))
+  @gdsii.encode_record(b, BgnLib, Int2s([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+  @gdsii.encode_record(b, LibName, Ascii("T"))
+  @gdsii.encode_record(b, Units, Real8s([0.001, 1.0e-9]))
+}
+
+///|
+fn wrap_cell_start(
+  b : @buffer.Buffer,
+  name : String,
+) -> Unit raise @gdsii.GdsError {
+  @gdsii.encode_record(b, BgnStr, Int2s([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+  @gdsii.encode_record(b, StrName, Ascii(name))
+}
+
+///|
+test "decode accepts optional metadata records and STRCLASS" {
+  let b = @buffer.Buffer()
+  @gdsii.encode_record(b, Header, Int2s([600]))
+  @gdsii.encode_record(b, BgnLib, Int2s([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+  @gdsii.encode_record(b, LibName, Ascii("OPT"))
+  @gdsii.encode_record(b, LibDirSize, Int2s([4]))
+  @gdsii.encode_record(b, SrfName, Ascii("SPACING"))
+  @gdsii.encode_record(b, LibSecur, Int2s([1, 2]))
+  @gdsii.encode_record(b, Format, Int2s([0]))
+  @gdsii.encode_record(b, Units, Real8s([0.001, 1.0e-9]))
+  @gdsii.encode_record(b, Format, Int2s([1]))
+  @gdsii.encode_record(b, Mask, Ascii("1-10"))
+  @gdsii.encode_record(b, EndMasks, Empty)
+  wrap_cell_start(b, "C")
+  @gdsii.encode_record(b, StrClass, BitArray(0))
+  @gdsii.encode_record(b, EndStr, Empty)
+  @gdsii.encode_record(b, EndLib, Empty)
+  let lib = @gdsii.decode_bytes(b.to_bytes())
+  assert_eq(lib.name, "OPT")
+  assert_eq(lib.cells.length(), 1)
+}
+
+///|
+test "decode rejects missing XY on BOUNDARY, PATH, BOX, NODE" {
+  let rts : Array[@gdsii.RecordType] = [
+    @gdsii.Boundary,
+    @gdsii.Path,
+    @gdsii.Box,
+    @gdsii.Node,
+  ]
+  for rt in rts {
+    let b = @buffer.Buffer()
+    wrap_lib_header(b)
+    wrap_cell_start(b, "C")
+    @gdsii.encode_record(b, rt, Empty)
+    @gdsii.encode_record(b, EndEl, Empty)
+    @gdsii.encode_record(b, EndStr, Empty)
+    @gdsii.encode_record(b, EndLib, Empty)
+    let r : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+      @gdsii.decode_bytes(b.to_bytes()),
+    ) catch {
+      e => Err(e)
+    }
+    assert_true(r is Err(@gdsii.MissingRequiredRecord(_)))
+  }
+}
+
+///|
+test "decode rejects malformed SREF, AREF, and TEXT records" {
+  // SREF missing SNAME
+  let b1 = @buffer.Buffer()
+  wrap_lib_header(b1)
+  wrap_cell_start(b1, "C")
+  @gdsii.encode_record(b1, Sref, Empty)
+  @gdsii.encode_record(b1, Xy, Int4s([0, 0]))
+  @gdsii.encode_record(b1, EndEl, Empty)
+  let r1 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b1.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r1 is Err(@gdsii.MissingRequiredRecord(_)))
+  // SREF wrong XY count
+  let b2 = @buffer.Buffer()
+  wrap_lib_header(b2)
+  wrap_cell_start(b2, "C")
+  @gdsii.encode_record(b2, Sref, Empty)
+  @gdsii.encode_record(b2, Sname, Ascii("X"))
+  @gdsii.encode_record(b2, Xy, Int4s([0, 0, 1, 1]))
+  @gdsii.encode_record(b2, EndEl, Empty)
+  let r2 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b2.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r2 is Err(@gdsii.InvalidPayloadLength(_)))
+  // AREF missing SNAME
+  let b3 = @buffer.Buffer()
+  wrap_lib_header(b3)
+  wrap_cell_start(b3, "C")
+  @gdsii.encode_record(b3, Aref, Empty)
+  @gdsii.encode_record(b3, ColRow, Int2s([2, 2]))
+  @gdsii.encode_record(b3, Xy, Int4s([0, 0, 10, 0, 0, 10]))
+  @gdsii.encode_record(b3, EndEl, Empty)
+  let r3 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b3.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r3 is Err(@gdsii.MissingRequiredRecord(_)))
+  // AREF wrong XY count
+  let b4 = @buffer.Buffer()
+  wrap_lib_header(b4)
+  wrap_cell_start(b4, "C")
+  @gdsii.encode_record(b4, Aref, Empty)
+  @gdsii.encode_record(b4, Sname, Ascii("X"))
+  @gdsii.encode_record(b4, ColRow, Int2s([2, 2]))
+  @gdsii.encode_record(b4, Xy, Int4s([0, 0]))
+  @gdsii.encode_record(b4, EndEl, Empty)
+  let r4 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b4.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r4 is Err(@gdsii.InvalidPayloadLength(_)))
+  // TEXT missing STRING and wrong XY count
+  let b5 = @buffer.Buffer()
+  wrap_lib_header(b5)
+  wrap_cell_start(b5, "C")
+  @gdsii.encode_record(b5, Text, Empty)
+  @gdsii.encode_record(b5, Xy, Int4s([0, 0]))
+  @gdsii.encode_record(b5, EndEl, Empty)
+  let r5 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b5.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r5 is Err(@gdsii.MissingRequiredRecord(_)))
+  let b6 = @buffer.Buffer()
+  wrap_lib_header(b6)
+  wrap_cell_start(b6, "C")
+  @gdsii.encode_record(b6, Text, Empty)
+  @gdsii.encode_record(b6, AsciiStringRec, Ascii("HI"))
+  @gdsii.encode_record(b6, Xy, Int4s([0, 0, 1, 1]))
+  @gdsii.encode_record(b6, EndEl, Empty)
+  let r6 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b6.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r6 is Err(@gdsii.InvalidPayloadLength(_)))
+}
+
+///|
+test "decode rejects bad UNITS, missing LIBNAME, missing STRNAME, unexpected records, and post-ENDLIB" {
+  // Missing LIBNAME
+  let b1 = @buffer.Buffer()
+  @gdsii.encode_record(b1, Header, Int2s([600]))
+  @gdsii.encode_record(b1, BgnLib, Int2s([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+  @gdsii.encode_record(b1, Units, Real8s([0.001, 1.0e-9]))
+  @gdsii.encode_record(b1, EndLib, Empty)
+  let r1 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b1.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r1 is Err(@gdsii.MissingRequiredRecord(_)))
+  // UNITS wrong count and wrong type
+  let b2 = @buffer.Buffer()
+  @gdsii.encode_record(b2, Header, Int2s([600]))
+  @gdsii.encode_record(b2, BgnLib, Int2s([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+  @gdsii.encode_record(b2, Units, Real8s([0.001]))
+  let r2 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b2.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r2 is Err(@gdsii.InvalidPayloadLength(_)))
+  // Structure missing STRNAME
+  let b3 = @buffer.Buffer()
+  wrap_lib_header(b3)
+  @gdsii.encode_record(b3, BgnStr, Int2s([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+  @gdsii.encode_record(b3, EndStr, Empty)
+  let r3 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b3.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r3 is Err(@gdsii.MissingRequiredRecord(_)))
+  // Record after ENDLIB
+  let b4 = @buffer.Buffer()
+  wrap_lib_header(b4)
+  @gdsii.encode_record(b4, EndLib, Empty)
+  @gdsii.encode_record(b4, StrName, Ascii("LATE"))
+  let r4 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b4.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r4 is Err(@gdsii.UnexpectedRecord(_)))
+  // PROPVALUE without PROPATTR
+  let b5 = @buffer.Buffer()
+  wrap_lib_header(b5)
+  wrap_cell_start(b5, "C")
+  @gdsii.encode_record(b5, Boundary, Empty)
+  @gdsii.encode_record(b5, PropValue, Ascii("ORPHAN"))
+  let r5 : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(b5.to_bytes()),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r5 is Err(@gdsii.UnexpectedRecord(_)))
+}
+
+///|
+test "scan_stream_stats sorts layers by layer then datatype" {
+  let c = @gdsii.GdsCell::new("S", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::rect(7, 2, 0, 0, 10, 10)),
+    @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 10, 10)),
+    @gdsii.Boundary(@gdsii.Boundary::rect(2, 1, 0, 0, 10, 10)),
+  ])
+  let raw = @gdsii.encode_library(@gdsii.GdsLibrary::new("SL", cells=[c]))
+  let stats = @gdsii.scan_stream_stats([raw])
+  assert_eq(stats.layers, [(2, 1), (7, 0), (7, 2)])
+}

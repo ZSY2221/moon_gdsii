@@ -313,3 +313,134 @@ test "built-in IC samples decode, encode, and flatten cleanly" {
   let defects_lib = @gdsii.decode_bytes(defects_raw)
   assert_true(@gdsii.find_cycles(defects_lib).length() >= 1)
 }
+
+///|
+test "polygon_bbox and polygon_area handle empty and sub-triangle inputs" {
+  assert_eq(@gdsii.polygon_bbox([]), None)
+  assert_eq(@gdsii.polygon_area([]), 0.0)
+  assert_eq(
+    @gdsii.polygon_area([
+      @gdsii.PointF::new(0.0, 0.0),
+      @gdsii.PointF::new(1.0, 0.0),
+    ]),
+    0.0,
+  )
+  let box_opt = @gdsii.polygon_bbox([
+    @gdsii.PointF::new(-3.0, 4.0),
+    @gdsii.PointF::new(7.0, -2.0),
+  ])
+  assert_eq(box_opt, Some(@gdsii.BBox::new(-3.0, -2.0, 7.0, 4.0)))
+}
+
+///|
+test "analyze_density handles empty cell and multiple datatypes on same layer" {
+  let empty_lib = @gdsii.GdsLibrary::new("E", cells=[
+    @gdsii.GdsCell::new("EMPTY"),
+  ])
+  let rep_empty = @gdsii.analyze_density(empty_lib, "EMPTY")
+  assert_eq(rep_empty.chip_bbox, None)
+  assert_eq(rep_empty.chip_area_um2, 0.0)
+  assert_eq(rep_empty.layers, [])
+  let multi_dt = @gdsii.GdsLibrary::new("MDT", cells=[
+    @gdsii.GdsCell::new("C", elements=[
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 2, 0, 0, 100, 100)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 100, 100)),
+    ]),
+  ])
+  let rep_mdt = @gdsii.analyze_density(multi_dt, "C")
+  assert_eq(rep_mdt.layers.length(), 2)
+  assert_eq(rep_mdt.layers[0].datatype, 0)
+  assert_eq(rep_mdt.layers[1].datatype, 2)
+}
+
+///|
+test "filter_library_layers filters Path, Text, Box, Node while keeping Sref/Aref" {
+  let sub = @gdsii.GdsCell::new("SUB", elements=[
+    @gdsii.Path(
+      @gdsii.Path::new(
+        7,
+        0,
+        [@gdsii.Point::new(0, 0), @gdsii.Point::new(50, 0)],
+        width=10,
+      ),
+    ),
+    @gdsii.Text(@gdsii.Text::new(7, 1, @gdsii.Point::new(0, 0), "A")),
+    @gdsii.Box(
+      @gdsii.Box::new(8, 0, [
+        @gdsii.Point::new(0, 0),
+        @gdsii.Point::new(5, 0),
+        @gdsii.Point::new(5, 5),
+        @gdsii.Point::new(0, 5),
+        @gdsii.Point::new(0, 0),
+      ]),
+    ),
+    @gdsii.Node(
+      @gdsii.Node::new(9, 0, [@gdsii.Point::new(0, 0), @gdsii.Point::new(10, 0)]),
+    ),
+  ])
+  let top = @gdsii.GdsCell::new("TOP", elements=[
+    @gdsii.Sref(@gdsii.Sref::new("SUB", @gdsii.Point::new(0, 0))),
+  ])
+  let lib = @gdsii.GdsLibrary::new("F", cells=[sub, top])
+  let kept = @gdsii.filter_library_layers(lib, [(7, 0), (9, 0)])
+  assert_eq(kept.cells[0].elements.length(), 2)
+  assert_eq(kept.cells[1].elements.length(), 1)
+  // Flatten skips Node cleanly
+  let flat = @gdsii.flatten_cell(kept, "TOP")
+  assert_eq(flat.polygons.length(), 1)
+}
+
+///|
+test "clip_flattened_to_library works with clip_bbox=None and preserves rotated Text" {
+  let cell = @gdsii.GdsCell::new("C", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::rect(1, 0, 0, 0, 100, 100)),
+    @gdsii.Text(
+      @gdsii.Text::new(
+        1,
+        1,
+        @gdsii.Point::new(50, 50),
+        "LBL",
+        mag=Some(2.0),
+        angle=Some(90.0),
+      ),
+    ),
+  ])
+  let lib = @gdsii.GdsLibrary::new("CL", cells=[cell])
+  let flat = @gdsii.flatten_cell(lib, "C")
+  let re = @gdsii.clip_flattened_to_library(flat, 0.001, 1.0e-9)
+  assert_eq(re.cells[0].elements.length(), 2)
+  let raw = @gdsii.encode_library(re)
+  let dec = @gdsii.decode_bytes(raw)
+  assert_true(
+    dec.cells[0].elements[1] is @gdsii.Text(t) &&
+    t.text == "LBL" &&
+    t.angle == Some(90.0),
+  )
+}
+
+///|
+test "clip_polygon via analyze_density on diagonal octagonal geometry" {
+  let oct = @gdsii.GdsCell::new("OCT", elements=[
+    @gdsii.Boundary(
+      @gdsii.Boundary::new(1, 0, [
+        @gdsii.Point::new(200, 0),
+        @gdsii.Point::new(800, 0),
+        @gdsii.Point::new(1000, 200),
+        @gdsii.Point::new(1000, 800),
+        @gdsii.Point::new(800, 1000),
+        @gdsii.Point::new(200, 1000),
+        @gdsii.Point::new(0, 800),
+        @gdsii.Point::new(0, 200),
+        @gdsii.Point::new(200, 0),
+      ]),
+    ),
+  ])
+  // Area = 1000^2 - 4 * (0.5 * 200 * 200) = 1_000_000 - 80_000 = 920_000 dbu^2 = 0.92 um^2
+  let lib = @gdsii.GdsLibrary::new("OCT_L", cells=[oct])
+  let rep = @gdsii.analyze_density(lib, "OCT", tile_cols=2, tile_rows=2)
+  assert_true(approx(rep.layers[0].area_um2, 0.92))
+  assert_true(approx(rep.layers[0].density_ratio, 0.92))
+  // Each quadrant clips cleanly to 0.92 density!
+  assert_true(approx(rep.max_tile_density, 0.92))
+  assert_true(approx(rep.min_tile_density, 0.92))
+}

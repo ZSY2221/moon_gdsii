@@ -204,13 +204,13 @@ test "flatten_cell expands AREF, BOX, layer filter, max_depth, and allow_danglin
 }
 
 ///|
-test "analyze_density computes per-layer CMP area and exact clipped tiles" {
-  // Chip bbox 0..1000 x 0..1000 = 1_000_000 dbu^2 = 1.0 um^2 (with 1nm DBU)
-  // Layer 7 covers left half [0..500, 0..1000] = 50% total density.
-  // In a 2x2 tile grid: left tiles have 100% density, right tiles have 0% density!
+test "analyze_density computes deduplicated single-layer CMP tiles and window compliance" {
+  // Chip bbox 0..1000 x 0..1000 = 1.0 um^2 (with 1nm DBU).
+  // Two overlapping M1 (7,0) rectangles [0..500, 0..1000] and [0..300, 0..1000] must union to 0.5 um^2 (not 0.8)!
   let cell = @gdsii.GdsCell::new("CMP_TEST", elements=[
     @gdsii.Boundary(@gdsii.Boundary::rect(1, 0, 0, 0, 1000, 1000)),
     @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 500, 1000)),
+    @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 300, 1000)),
   ])
   let lib = @gdsii.GdsLibrary::new("CMP", cells=[cell])
   let rep = @gdsii.analyze_density(lib, "CMP_TEST", tile_cols=2, tile_rows=2)
@@ -219,30 +219,62 @@ test "analyze_density computes per-layer CMP area and exact clipped tiles" {
   assert_eq(rep.layers[0].layer, 1)
   assert_true(approx(rep.layers[0].density_ratio, 1.0))
   assert_eq(rep.layers[1].layer, 7)
+  assert_eq(rep.layers[1].polygon_count, 2)
+  assert_true(approx(rep.layers[1].area_um2, 0.5))
   assert_true(approx(rep.layers[1].density_ratio, 0.5))
+  assert_eq(rep.cmp_layer, Some((7, 0)))
   assert_eq(rep.tiles.length(), 4)
-  // Note both layers overlap in left tiles -> sum > 1.0 unless filtered; filter to metal7 first!
-  let metal_only = @gdsii.filter_library_layers(lib, [(7, 0)])
-  let rep7 = @gdsii.analyze_density(
-    metal_only,
+  for t in rep.tiles {
+    assert_true(t.density_ratio >= 0.0 && t.density_ratio <= 1.0)
+  }
+  assert_true(approx(rep.max_tile_density, 1.0))
+  assert_true(approx(rep.min_tile_density, 0.0))
+  assert_false(rep.cmp_window_pass)
+
+  // Explicit cmp_layer=(1, 0) yields 100% uniform tile density across all 4 quadrants
+  let rep1 = @gdsii.analyze_density(
+    lib,
     "CMP_TEST",
     tile_cols=2,
     tile_rows=2,
+    cmp_layer=Some((1, 0)),
   )
-  assert_true(approx(rep7.chip_area_um2, 0.5))
-  assert_true(approx(rep7.layers[0].density_ratio, 1.0))
-  assert_true(approx(rep7.max_tile_density, 1.0))
-  // Single-layer non-uniform tile test: left [0..500, 0..1000] + tiny corner mark [900..1000, 900..1000]
-  let single = @gdsii.GdsLibrary::new("CMP1", cells=[
-    @gdsii.GdsCell::new("T", elements=[
-      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 500, 1000)),
-      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 900, 900, 1000, 1000)),
+  assert_eq(rep1.cmp_layer, Some((1, 0)))
+  assert_true(approx(rep1.min_tile_density, 1.0))
+  assert_true(approx(rep1.max_tile_density, 1.0))
+  assert_false(rep1.cmp_window_pass)
+
+  // Uniform 50% fill across every tile passes 20%..75% foundry CMP window
+  let uniform = @gdsii.GdsLibrary::new("UNI", cells=[
+    @gdsii.GdsCell::new("U", elements=[
+      @gdsii.Boundary(@gdsii.Boundary::rect(1, 0, 0, 0, 1000, 1000)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 250, 1000, 750)),
     ]),
   ])
-  let rep_s = @gdsii.analyze_density(single, "T", tile_cols=2, tile_rows=2)
-  assert_true(approx(rep_s.chip_area_um2, 1.0))
-  assert_true(approx(rep_s.max_tile_density, 1.0))
-  assert_true(approx(rep_s.min_tile_density, 0.0))
+  let rep_u = @gdsii.analyze_density(uniform, "U", tile_cols=2, tile_rows=2)
+  assert_true(approx(rep_u.min_tile_density, 0.5))
+  assert_true(approx(rep_u.max_tile_density, 0.5))
+  assert_true(rep_u.cmp_window_pass)
+}
+
+///|
+test "flatten_cell break_cycles safely flattens cyclic hierarchy without raising" {
+  let defects_lib = @gdsii.decode_bytes(@gdsii.sample_audit_defects())
+  let flat = @gdsii.flatten_cell(
+    defects_lib,
+    "DEFECTIVE_TOP",
+    options=@gdsii.FlattenOptions::new(allow_dangling=true, break_cycles=true),
+  )
+  assert_true(flat.polygons.length() > 0)
+  let den = @gdsii.analyze_density(
+    defects_lib,
+    "DEFECTIVE_TOP",
+    allow_dangling=true,
+    break_cycles=true,
+  )
+  for t in den.tiles {
+    assert_true(t.density_ratio >= 0.0 && t.density_ratio <= 1.0)
+  }
 }
 
 ///|
@@ -443,4 +475,78 @@ test "clip_polygon via analyze_density on diagonal octagonal geometry" {
   // Each quadrant clips cleanly to 0.92 density!
   assert_true(approx(rep.max_tile_density, 0.92))
   assert_true(approx(rep.min_tile_density, 0.92))
+}
+
+///|
+test "analyze_density fallback layer selection and filter_library_layers on Boundary" {
+  let lib = @gdsii.GdsLibrary::new("CUSTOM_L", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[
+      @gdsii.Boundary(@gdsii.Boundary::rect(42, 0, 0, 0, 100, 100)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(99, 0, 0, 0, 50, 50)),
+    ]),
+  ])
+  let rep = @gdsii.analyze_density(lib, "TOP", tile_cols=2, tile_rows=2)
+  assert_eq(rep.cmp_layer, Some((42, 0)))
+  let filtered = @gdsii.filter_library_layers(lib, [(42, 0)])
+  assert_eq(filtered.cells[0].elements.length(), 1)
+  // Two identical overlapping triangles trigger clamp01 > 1.0 safety guard without panic
+  let tri_ov = @gdsii.GdsLibrary::new("TRI_OV", cells=[
+    @gdsii.GdsCell::new("T", elements=[
+      @gdsii.Boundary(
+        @gdsii.Boundary::new(5, 0, [
+          @gdsii.Point::new(0, 0),
+          @gdsii.Point::new(100, 0),
+          @gdsii.Point::new(50, 100),
+          @gdsii.Point::new(0, 0),
+        ]),
+      ),
+      @gdsii.Boundary(
+        @gdsii.Boundary::new(5, 0, [
+          @gdsii.Point::new(0, 0),
+          @gdsii.Point::new(100, 0),
+          @gdsii.Point::new(50, 100),
+          @gdsii.Point::new(0, 0),
+        ]),
+      ),
+      @gdsii.Boundary(
+        @gdsii.Boundary::new(5, 0, [
+          @gdsii.Point::new(0, 0),
+          @gdsii.Point::new(100, 0),
+          @gdsii.Point::new(50, 100),
+          @gdsii.Point::new(0, 0),
+        ]),
+      ),
+    ]),
+  ])
+  let rep_tri = @gdsii.analyze_density(tri_ov, "T", tile_cols=2, tile_rows=2)
+  assert_true(rep_tri.layers[0].density_ratio <= 1.0)
+  assert_true(rep_tri.max_tile_density <= 1.0)
+  // Unclosed 4-vertex Boundary & empty Boundary through flatten + clip_flattened_to_library
+  let clip_edge = @gdsii.GdsLibrary::new("CLIP_EDGE", cells=[
+    @gdsii.GdsCell::new("C", elements=[
+      @gdsii.Boundary(@gdsii.Boundary::new(1, 0, [])),
+      @gdsii.Boundary(
+        @gdsii.Boundary::new(1, 0, [
+          @gdsii.Point::new(0, 0),
+          @gdsii.Point::new(50, 0),
+          @gdsii.Point::new(50, 50),
+          @gdsii.Point::new(0, 50),
+        ]),
+      ),
+      @gdsii.Boundary(
+        @gdsii.Boundary::new(1, 0, [
+          @gdsii.Point::new(0, 0),
+          @gdsii.Point::new(10, 0),
+        ]),
+      ),
+    ]),
+  ])
+  let flat_ce = @gdsii.flatten_cell(clip_edge, "C")
+  let re_ce = @gdsii.clip_flattened_to_library(
+    flat_ce,
+    0.001,
+    1.0e-9,
+    clip_bbox=Some(@gdsii.BBox::new(0.0, 0.0, 100.0, 100.0)),
+  )
+  assert_eq(re_ce.cells[0].elements.length(), 1)
 }

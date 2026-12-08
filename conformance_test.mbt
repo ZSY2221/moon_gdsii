@@ -1205,7 +1205,7 @@ test "scan_stream_stats matches sample_cmos_nand2 exact element counts" {
   let raw = @gdsii.encode_library(@gdsii.sample_cmos_nand2())
   let stats = @gdsii.scan_stream_stats([raw])
   assert_eq(stats.cell_count, 1)
-  assert_eq(stats.boundary_count, 17)
+  assert_eq(stats.boundary_count, 18)
   assert_eq(stats.path_count, 3)
   assert_eq(stats.text_count, 5)
 }

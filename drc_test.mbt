@@ -1,47 +1,192 @@
 ///|
-test "sample_ring_oscillator is DRC-clean, audit-clean, and roundtrips cleanly" {
+test "all three normal IC macros (RingOsc, SRAM 4x4, NAND2) are audit-clean and 0-DRC" {
   let osc = @gdsii.sample_ring_oscillator()
-  let aud = @gdsii.audit_library(osc)
-  assert_eq(aud.error_count, 0)
-  assert_eq(aud.warning_count, 0)
+  assert_eq(@gdsii.audit_library(osc).error_count, 0)
+  assert_eq(@gdsii.audit_library(osc).warning_count, 0)
   assert_eq(@gdsii.top_cells(osc), ["RING_OSC_5_TOP"])
-  let drc = @gdsii.check_drc(osc, "RING_OSC_5_TOP")
-  assert_eq(drc.rules_checked, 13)
-  assert_eq(drc.violation_count, 0)
-  let raw = @gdsii.encode_library(osc)
-  assert_eq(@gdsii.decode_bytes(raw), osc)
-  let den = @gdsii.analyze_density(osc, "RING_OSC_5_TOP")
-  assert_eq(den.layers.length(), 9)
-}
+  let drc_osc = @gdsii.check_drc(osc, "RING_OSC_5_TOP")
+  assert_eq(drc_osc.rules_checked, 13)
+  assert_eq(drc_osc.violation_count, 0)
+  assert_eq(@gdsii.decode_bytes(@gdsii.encode_library(osc)), osc)
 
-///|
-test "sample_sram_4x4 reports exact deterministic spacing violations across tight array/decoder gaps" {
   let sram = @gdsii.sample_sram_4x4()
-  let drc = @gdsii.check_drc(sram, "SRAM_4X4_TOP")
-  assert_eq(drc.violation_count, 31)
-  let mut poly_cnt = 0
-  let mut m1_cnt = 0
-  for v in drc.violations {
-    assert_eq(v.kind, @gdsii.MinSpacing)
-    if v.rule_name == "POLY.S.1" {
-      poly_cnt = poly_cnt + 1
-    } else if v.rule_name == "M1.S.1" {
-      m1_cnt = m1_cnt + 1
-    }
-  }
-  assert_eq(poly_cnt, 3)
-  assert_eq(m1_cnt, 28)
+  assert_eq(@gdsii.audit_library(sram).error_count, 0)
+  assert_eq(@gdsii.audit_library(sram).warning_count, 0)
+  let drc_sram = @gdsii.check_drc(sram, "SRAM_4X4_TOP")
+  assert_eq(drc_sram.violation_count, 0)
+
+  let nand = @gdsii.sample_cmos_nand2()
+  assert_eq(@gdsii.audit_library(nand).error_count, 0)
+  assert_eq(@gdsii.audit_library(nand).warning_count, 0)
+  let drc_nand = @gdsii.check_drc(nand, "NAND2_X1")
+  assert_eq(drc_nand.violation_count, 0)
 }
 
 ///|
-test "sample_cmos_nand2 detects missing M1 contact strap and under-enclosed round-cap Via1" {
-  let nand = @gdsii.sample_cmos_nand2()
-  let drc = @gdsii.check_drc(nand, "NAND2_X1")
-  assert_eq(drc.violation_count, 2)
-  assert_eq(drc.violations[0].rule_name, "CO.E.M1")
-  assert_eq(drc.violations[0].kind, @gdsii.Enclosure)
-  assert_eq(drc.violations[1].rule_name, "VIA1.E.M2")
-  assert_eq(drc.violations[1].kind, @gdsii.Enclosure)
+test "sample_audit_defects combines stream/audit defects with 6 Manhattan DRC violations" {
+  let raw = @gdsii.sample_audit_defects()
+  let lib = @gdsii.decode_bytes(raw)
+  let drc = @gdsii.check_drc(lib, "DEFECTIVE_TOP")
+  assert_eq(drc.violation_count, 6)
+  let rules = drc.violations.map(fn(v) { v.rule_name })
+  assert_true(rules.contains("POLY.W.1"))
+  assert_true(rules.contains("POLY.S.1"))
+  assert_true(rules.contains("M1.W.1"))
+  assert_true(rules.contains("M1.S.1"))
+  assert_true(rules.contains("CO.E.M1"))
+  assert_true(rules.contains("VIA1.E.M2"))
+}
+
+///|
+test "union-first DRC eliminates false enclosures across abutting metal shapes and checks ring width" {
+  // Two abutting M1 rectangles (x=0..100 and x=100..200) enclosing a centered Via1 [50..150, 50..150]
+  // Without union-first, neither rectangle alone encloses Via1; WITH union-first, merged M1 [0..200, 0..200] encloses with 50 >= 30!
+  let lib = @gdsii.GdsLibrary::new("ABUT", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 100, 200)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 100, 0, 200, 200)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 50, 50, 150, 150)),
+      // Closed Metal2 ring (width=180) with centered inner block: verify keyhole slit does not cause MinWidth false positive
+      @gdsii.Path(
+        @gdsii.Path::new(
+          9,
+          0,
+          [
+            @gdsii.Point::new(500, 1000),
+            @gdsii.Point::new(1500, 1000),
+            @gdsii.Point::new(1500, 2000),
+            @gdsii.Point::new(500, 2000),
+            @gdsii.Point::new(500, 1000),
+          ],
+          width=180,
+          path_type=0,
+        ),
+      ),
+      // Via1 enclosed in L-shaped merged M1 with 20 DBU inner margin (< 30 -> caught via binary-search enclosure!)
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 2000, 0, 2400, 200)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 2000, 200, 2200, 400)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 2020, 20, 2120, 120)),
+    ]),
+  ])
+  let rep = @gdsii.check_drc(lib, "TOP", rules=[
+    @gdsii.DrcRule::new("M2.W", MinWidth, 9, 0, 80),
+    @gdsii.DrcRule::new(
+      "V1.E.M1",
+      Enclosure,
+      8,
+      0,
+      30,
+      enclosing_layer=7,
+      enclosing_datatype=0,
+    ),
+  ])
+  assert_eq(rep.violation_count, 1)
+  assert_eq(rep.violations[0].rule_name, "V1.E.M1")
+  assert_true((rep.violations[0].measured_dbu - 20.0).abs() < 1.0e-6)
+}
+
+///|
+test "drc handles non-Manhattan outer enclosures, multi-side rect margins, diamond spacing, and fractional coords" {
+  let lib = @gdsii.GdsLibrary::new("DRC_EXTRA", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[
+      // Non-Manhattan round-cap M2 enclosing Via1 (pass) and tight Via1 (fail) and outside Via1
+      @gdsii.Path(
+        @gdsii.Path::new(
+          9,
+          0,
+          [@gdsii.Point::new(0, 500), @gdsii.Point::new(800, 500)],
+          width=260,
+          path_type=1,
+        ),
+      ),
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 150, 450, 250, 550)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 450, 390, 550, 490)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 450, 625, 550, 725)),
+      // Diamond 4-vertex polygon vs rectangle with gap on left/right (covers is_axis_rect_pts false & bbox_gap left branch)
+      @gdsii.Boundary(
+        @gdsii.Boundary::new(7, 0, [
+          @gdsii.Point::new(2000, 50),
+          @gdsii.Point::new(2050, 0),
+          @gdsii.Point::new(2100, 50),
+          @gdsii.Point::new(2050, 100),
+          @gdsii.Point::new(2000, 50),
+        ]),
+      ),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 1850, 0, 1950, 100)),
+      // Non-Manhattan triangles out of x-order + 4-pt trapezoid (covers is_axis_rect_pts false & bbox_gap left branch)
+      @gdsii.Boundary(
+        @gdsii.Boundary::new(7, 0, [
+          @gdsii.Point::new(7200, 0),
+          @gdsii.Point::new(7400, 0),
+          @gdsii.Point::new(7350, 200),
+          @gdsii.Point::new(7250, 200),
+          @gdsii.Point::new(7200, 0),
+        ]),
+      ),
+      @gdsii.Boundary(
+        @gdsii.Boundary::new(7, 0, [
+          @gdsii.Point::new(7040, 20),
+          @gdsii.Point::new(7140, 20),
+          @gdsii.Point::new(7100, 180),
+          @gdsii.Point::new(7040, 20),
+        ]),
+      ),
+      // Non-Manhattan round-cap top-margin shortfall (covers non-Manhattan m_t < m)
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 450, 520, 550, 620)),
+      // Rectangular enclosures failing on right, bottom, and top margins + fractional path width 15
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 3000, 0, 3200, 200)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 3090, 50, 3190, 150)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 4000, 0, 4200, 200)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 4050, 10, 4150, 110)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 5000, 0, 5200, 200)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(8, 0, 5050, 50, 5150, 190)),
+      // Fractional odd-width L-path enclosing a fractional-origin path-converted polygon (covers try_pts_to_int/try_bbox_to_int None)
+      @gdsii.Path(
+        @gdsii.Path::new(
+          7,
+          0,
+          [
+            @gdsii.Point::new(6000, 50),
+            @gdsii.Point::new(6300, 50),
+            @gdsii.Point::new(6300, 400),
+          ],
+          width=201,
+          path_type=2,
+        ),
+      ),
+      @gdsii.Path(
+        @gdsii.Path::new(
+          8,
+          0,
+          [@gdsii.Point::new(6200, 50), @gdsii.Point::new(6290, 50)],
+          width=99,
+          path_type=0,
+        ),
+      ),
+    ]),
+  ])
+  let rep = @gdsii.check_drc(lib, "TOP", rules=[
+    @gdsii.DrcRule::new(
+      "V1.E.M2",
+      Enclosure,
+      8,
+      0,
+      30,
+      enclosing_layer=9,
+      enclosing_datatype=0,
+    ),
+    @gdsii.DrcRule::new(
+      "V1.E.M1",
+      Enclosure,
+      8,
+      0,
+      30,
+      enclosing_layer=7,
+      enclosing_datatype=0,
+    ),
+    @gdsii.DrcRule::new("M1.S.1", MinSpacing, 7, 0, 120),
+  ])
+  assert_true(rep.violation_count >= 5)
 }
 
 ///|

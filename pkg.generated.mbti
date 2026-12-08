@@ -7,11 +7,25 @@ import {
 }
 
 // Values
-pub fn analyze_density(GdsLibrary, String, tile_cols? : Int32, tile_rows? : Int32) -> DensityReport raise GdsError
+pub fn analyze_density(GdsLibrary, String, tile_cols? : Int32, tile_rows? : Int32, cmp_layer? : (Int32, Int32)?, allow_dangling? : Bool, break_cycles? : Bool) -> DensityReport raise GdsError
 
 pub fn audit_bytes(Bytes, grid_dbu? : Int32) -> AuditReport
 
 pub fn audit_library(GdsLibrary, grid_dbu? : Int32) -> AuditReport
+
+pub fn boolean_and(Array[Array[Point]], Array[Array[Point]]) -> Array[Array[Point]] raise GdsError
+
+pub fn boolean_and_f(Array[Array[PointF]], Array[Array[PointF]]) -> Array[Array[PointF]]
+
+pub fn boolean_op(Array[Array[Point]], Array[Array[Point]], BooleanOp) -> Array[Array[Point]] raise GdsError
+
+pub fn boolean_or(Array[Array[Point]], Array[Array[Point]]) -> Array[Array[Point]] raise GdsError
+
+pub fn boolean_sub(Array[Array[Point]], Array[Array[Point]]) -> Array[Array[Point]] raise GdsError
+
+pub fn boolean_sub_f(Array[Array[PointF]], Array[Array[PointF]]) -> Array[Array[PointF]]
+
+pub fn boolean_xor(Array[Array[Point]], Array[Array[Point]]) -> Array[Array[Point]] raise GdsError
 
 pub fn build_cell_dag(GdsLibrary) -> CellDag
 
@@ -29,6 +43,8 @@ pub fn decode_real8(BytesView) -> Double raise GdsError
 
 pub fn decode_real8_u64(UInt64) -> Double
 
+pub fn default_cmos_connect_rules() -> Array[StackConnectRule]
+
 pub fn default_cmos_drc_rules() -> Array[DrcRule]
 
 pub fn encode_library(GdsLibrary) -> Bytes raise GdsError
@@ -38,6 +54,10 @@ pub fn encode_real8(Double) -> Bytes raise GdsError
 pub fn encode_real8_u64(Double) -> UInt64 raise GdsError
 
 pub fn encode_record(@buffer.Buffer, RecordType, RecordPayload) -> Unit raise GdsError
+
+pub fn extract_mos_gates(GdsLibrary, String, active_layer? : (Int32, Int32), poly_layer? : (Int32, Int32), nwell_layer? : (Int32, Int32)) -> MosReport raise GdsError
+
+pub fn extract_nets(GdsLibrary, String, rules? : Array[StackConnectRule]) -> NetlistReport raise GdsError
 
 pub fn filter_library_layers(GdsLibrary, Array[(Int32, Int32)]) -> GdsLibrary
 
@@ -50,6 +70,10 @@ pub fn inspect_real8_bytes(BytesView) -> Real8Inspect raise GdsError
 pub fn inspect_real8_u64(UInt64) -> Real8Inspect
 
 pub fn inspect_records(Bytes, offset? : Int32, limit? : Int32) -> (Int32, Array[RecordSummary])
+
+pub fn is_orthogonal_polygon(Array[Point]) -> Bool
+
+pub fn is_orthogonal_polygon_f(Array[PointF]) -> Bool
 
 pub fn path_to_polygon(Path, round_segments? : Int32) -> Array[PointF]
 
@@ -70,6 +94,10 @@ pub fn scan_chunks(Array[Bytes], (Int32, Record) -> Unit) -> Int32 raise GdsErro
 pub fn scan_stream_stats(Array[Bytes]) -> StreamStats raise GdsError
 
 pub fn top_cells(GdsLibrary) -> Array[String]
+
+pub fn union_layer(Array[Array[Point]]) -> Array[Array[Point]] raise GdsError
+
+pub fn union_layer_f(Array[Array[PointF]]) -> Array[Array[PointF]]
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -144,6 +172,14 @@ pub fn BBox::union(Self, Self) -> Self
 pub fn BBox::width(Self) -> Double
 
 #derive(Eq, @debug.Debug)
+pub(all) enum BooleanOp {
+  Union
+  Intersection
+  Difference
+  Xor
+}
+
+#derive(Eq, @debug.Debug)
 pub struct Boundary {
   layer : Int32
   datatype : Int32
@@ -195,6 +231,8 @@ pub struct DensityReport {
   chip_bbox : BBox?
   chip_area_um2 : Double
   layers : Array[LayerDensityStat]
+  cmp_layer : (Int32, Int32)?
+  cmp_window_pass : Bool
   max_tile_density : Double
   min_tile_density : Double
   tiles : Array[TileDensity]
@@ -242,6 +280,17 @@ pub struct DrcViolation {
 }
 
 #derive(Eq, @debug.Debug)
+pub struct ExtractedNet {
+  id : Int32
+  name : String
+  labels : Array[String]
+  poly_indices : Array[Int32]
+  layers : Array[(Int32, Int32)]
+  via_count : Int32
+  bbox : BBox
+}
+
+#derive(Eq, @debug.Debug)
 pub struct FlatPolygon {
   layer : Int32
   datatype : Int32
@@ -266,9 +315,10 @@ pub struct FlattenOptions {
   include_paths_as_polygons : Bool
   round_segments : Int32
   allow_dangling : Bool
+  break_cycles : Bool
 }
 pub fn FlattenOptions::default() -> Self
-pub fn FlattenOptions::new(max_depth? : Int32, layer_filter? : Array[(Int32, Int32)]?, include_paths_as_polygons? : Bool, round_segments? : Int32, allow_dangling? : Bool) -> Self
+pub fn FlattenOptions::new(max_depth? : Int32, layer_filter? : Array[(Int32, Int32)]?, include_paths_as_polygons? : Bool, round_segments? : Int32, allow_dangling? : Bool, break_cycles? : Bool) -> Self
 
 #derive(Eq, @debug.Debug)
 pub struct FlattenedCell {
@@ -323,6 +373,35 @@ pub struct LayerDensityStat {
   area_um2 : Double
   density_ratio : Double
   bbox : BBox?
+}
+
+#derive(Eq, @debug.Debug)
+pub struct MosGate {
+  id : Int32
+  kind : String
+  width_dbu : Double
+  length_dbu : Double
+  w_over_l : Double
+  area_dbu2 : Double
+  bbox : BBox
+  points : Array[PointF]
+}
+
+#derive(Eq, @debug.Debug)
+pub struct MosReport {
+  cell_name : String
+  gate_count : Int32
+  pmos_count : Int32
+  nmos_count : Int32
+  gates : Array[MosGate]
+}
+
+#derive(Eq, @debug.Debug)
+pub struct NetlistReport {
+  cell_name : String
+  net_count : Int32
+  nets : Array[ExtractedNet]
+  poly_to_net : Array[Int32]
 }
 
 #derive(Eq, @debug.Debug)
@@ -497,6 +576,17 @@ pub struct Sref {
   properties : Array[Property]
 }
 pub fn Sref::new(String, Point, strans? : Strans?, mag? : Double?, angle? : Double?, elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct StackConnectRule {
+  via_layer : Int32
+  via_datatype : Int32
+  lower_layer : Int32
+  lower_datatype : Int32
+  upper_layer : Int32
+  upper_datatype : Int32
+}
+pub fn StackConnectRule::new(Int32, Int32, Int32, Int32, Int32, Int32) -> Self
 
 #derive(Eq, @debug.Debug)
 pub struct Strans {

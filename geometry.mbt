@@ -373,11 +373,13 @@ pub struct FlattenOptions {
   include_paths_as_polygons : Bool
   round_segments : Int32
   allow_dangling : Bool
+  break_cycles : Bool
 }
 
 ///|
 /// Default `FlattenOptions` expanding full depth (`max_depth = -1`),
-/// converting `PATH` elements to polygons, and strictly rejecting dangling refs.
+/// converting `PATH` elements to polygons, and strictly rejecting dangling refs
+/// and cyclic references.
 pub fn FlattenOptions::default() -> FlattenOptions {
   {
     max_depth: -1,
@@ -385,6 +387,7 @@ pub fn FlattenOptions::default() -> FlattenOptions {
     include_paths_as_polygons: true,
     round_segments: 16,
     allow_dangling: false,
+    break_cycles: false,
   }
 }
 
@@ -396,6 +399,7 @@ pub fn FlattenOptions::new(
   include_paths_as_polygons~ : Bool = true,
   round_segments~ : Int32 = 16,
   allow_dangling~ : Bool = false,
+  break_cycles~ : Bool = false,
 ) -> FlattenOptions {
   {
     max_depth,
@@ -403,6 +407,7 @@ pub fn FlattenOptions::new(
     include_paths_as_polygons,
     round_segments,
     allow_dangling,
+    break_cycles,
   }
 }
 
@@ -510,6 +515,9 @@ pub fn flatten_cell(
     depth : Int32,
   ) -> Unit raise GdsError {
     if active_set.contains(cname) {
+      if options.break_cycles {
+        return
+      }
       let cyc : Array[String] = []
       let mut copy = false
       for s in active_stack {
@@ -761,22 +769,67 @@ pub struct TileDensity {
 }
 
 ///|
-/// Full chip/cell pattern density and bounding-box report.
+/// Full chip/cell pattern density and single-layer CMP uniformity report.
 #derive(Debug, Eq)
 pub struct DensityReport {
   cell_name : String
   chip_bbox : BBox?
   chip_area_um2 : Double
   layers : Array[LayerDensityStat]
+  cmp_layer : (Int32, Int32)?
+  cmp_window_pass : Bool
   max_tile_density : Double
   min_tile_density : Double
   tiles : Array[TileDensity]
 }
 
 ///|
-/// Computes per-layer polygon areas, chip bounding box, overall pattern density,
-/// and a `tile_cols * tile_rows` CMP local tile density grid via exact
-/// Sutherland-Hodgman polygon clipping.
+fn clamp01(v : Double) -> Double {
+  if v < 0.0 {
+    0.0
+  } else if v > 1.0 {
+    1.0
+  } else {
+    v
+  }
+}
+
+///|
+fn select_cmp_target_layer(
+  cmp_layer : (Int32, Int32)?,
+  sorted_keys : Array[(Int32, Int32)],
+) -> (Int32, Int32)? {
+  match cmp_layer {
+    Some(k) => Some(k)
+    None => {
+      let preferred : Array[(Int32, Int32)] = [
+        (7, 0),
+        (9, 0),
+        (3, 0),
+        (2, 0),
+        (1, 0),
+      ]
+      for cand in preferred {
+        for k in sorted_keys {
+          if k == cand {
+            return Some(cand)
+          }
+        }
+      }
+      if sorted_keys.is_empty() {
+        None
+      } else {
+        Some(sorted_keys[0])
+      }
+    }
+  }
+}
+
+///|
+/// Computes deduplicated per-layer polygon areas (via single-layer `union_layer_f`),
+/// chip bounding box, overall pattern density, and a `tile_cols * tile_rows`
+/// single-layer CMP local tile density grid strictly in `0.0..=1.0`, checking
+/// against the `20%–75%` foundry uniformity window.
 ///
 /// ```mbt check
 /// test {
@@ -790,8 +843,15 @@ pub fn analyze_density(
   cell_name : String,
   tile_cols~ : Int32 = 4,
   tile_rows~ : Int32 = 4,
+  cmp_layer~ : (Int32, Int32)? = None,
+  allow_dangling~ : Bool = false,
+  break_cycles~ : Bool = false,
 ) -> DensityReport raise GdsError {
-  let flat = flatten_cell(lib, cell_name)
+  let flat = flatten_cell(
+    lib,
+    cell_name,
+    options=FlattenOptions::new(allow_dangling~, break_cycles~),
+  )
   let um_per_dbu = lib.meters_per_dbu * 1.0e6
   let dbu2_to_um2 = um_per_dbu * um_per_dbu
   let chip_area_dbu2 = match flat.bbox {
@@ -799,27 +859,24 @@ pub fn analyze_density(
     None => 0.0
   }
   let chip_area_um2 = chip_area_dbu2 * dbu2_to_um2
-  let layer_counts : Map[(Int32, Int32), Int32] = Map([])
-  let layer_areas : Map[(Int32, Int32), Double] = Map([])
+  let layer_polys : Map[(Int32, Int32), Array[Array[PointF]]] = Map([])
   let layer_bboxes : Map[(Int32, Int32), BBox] = Map([])
-  let poly_bboxes : Array[BBox?] = Array(capacity=flat.polygons.length())
   for poly in flat.polygons {
     let key = (poly.layer, poly.datatype)
-    let area = polygon_area(poly.points)
-    let pb = BBox::from_points(poly.points)
-    poly_bboxes.push(pb)
-    layer_counts[key] = layer_counts.get(key).unwrap_or(0) + 1
-    layer_areas[key] = layer_areas.get(key).unwrap_or(0.0) + area
-    if pb is Some(b) {
-      let merged = match layer_bboxes.get(key) {
+    match layer_polys.get(key) {
+      Some(arr) => arr.push(poly.points)
+      None => layer_polys[key] = [poly.points]
+    }
+    if BBox::from_points(poly.points) is Some(b) {
+      let merged_bb = match layer_bboxes.get(key) {
         Some(prev) => prev.union(b)
         None => b
       }
-      layer_bboxes[key] = merged
+      layer_bboxes[key] = merged_bb
     }
   }
   let keys : Array[(Int32, Int32)] = []
-  for k, _ in layer_counts {
+  for k, _ in layer_polys {
     keys.push(k)
   }
   keys.sort_by(fn(a, b) {
@@ -829,20 +886,43 @@ pub fn analyze_density(
       a.1.compare(b.1)
     }
   })
+  let merged_by_layer : Map[(Int32, Int32), Array[(Array[PointF], BBox)]] = Map([],
+  )
   let layers : Array[LayerDensityStat] = Array(capacity=keys.length())
   for k in keys {
-    let a_dbu2 = layer_areas.get(k).unwrap_or(0.0)
+    let raw_polys = layer_polys.get(k).unwrap_or([])
+    let merged = union_layer_f(raw_polys)
+    let merged_with_bb : Array[(Array[PointF], BBox)] = Array(
+      capacity=merged.length(),
+    )
+    let mut a_dbu2 = 0.0
+    for mp in merged {
+      a_dbu2 = a_dbu2 + polygon_area(mp)
+      if BBox::from_points(mp) is Some(pb) {
+        merged_with_bb.push((mp, pb))
+      }
+    }
+    merged_by_layer[k] = merged_with_bb
     let a_um2 = a_dbu2 * dbu2_to_um2
-    let ratio = if chip_area_dbu2 > 0.0 { a_dbu2 / chip_area_dbu2 } else { 0.0 }
+    let ratio = if chip_area_dbu2 > 0.0 {
+      clamp01(a_dbu2 / chip_area_dbu2)
+    } else {
+      0.0
+    }
     layers.push({
       layer: k.0,
       datatype: k.1,
-      polygon_count: layer_counts.get(k).unwrap_or(0),
+      polygon_count: raw_polys.length(),
       area_dbu2: a_dbu2,
       area_um2: a_um2,
       density_ratio: ratio,
       bbox: layer_bboxes.get(k),
     })
+  }
+  let selected_cmp = select_cmp_target_layer(cmp_layer, keys)
+  let cmp_items : Array[(Array[PointF], BBox)] = match selected_cmp {
+    Some(k) => merged_by_layer.get(k).unwrap_or([])
+    None => []
   }
   let tiles : Array[TileDensity] = []
   let mut max_tile = 0.0
@@ -863,19 +943,22 @@ pub fn analyze_density(
         let x1 = if c == tile_cols - 1 { cb.max_x } else { x0 + tw }
         let tbox = BBox::new(x0, y0, x1, y1)
         let mut covered = 0.0
-        for idx, poly in flat.polygons {
-          if poly_bboxes[idx] is Some(pb) {
-            if pb.max_x < tbox.min_x ||
-              pb.min_x > tbox.max_x ||
-              pb.max_y < tbox.min_y ||
-              pb.min_y > tbox.max_y {
-              continue
-            }
-            let clipped = clip_polygon_to_bbox(poly.points, tbox)
-            covered = covered + polygon_area(clipped)
+        for item in cmp_items {
+          let (pts, pb) = item
+          if pb.max_x < tbox.min_x ||
+            pb.min_x > tbox.max_x ||
+            pb.max_y < tbox.min_y ||
+            pb.min_y > tbox.max_y {
+            continue
           }
+          let clipped = clip_polygon_to_bbox(pts, tbox)
+          covered = covered + polygon_area(clipped)
         }
-        let ratio = if tile_area > 0.0 { covered / tile_area } else { 0.0 }
+        let ratio = if tile_area > 0.0 {
+          clamp01(covered / tile_area)
+        } else {
+          0.0
+        }
         if first_tile {
           max_tile = ratio
           min_tile = ratio
@@ -892,11 +975,16 @@ pub fn analyze_density(
       }
     }
   }
+  let cmp_window_pass = !tiles.is_empty() &&
+    min_tile >= 0.20 - 1.0e-9 &&
+    max_tile <= 0.75 + 1.0e-9
   {
     cell_name,
     chip_bbox: flat.bbox,
     chip_area_um2,
     layers,
+    cmp_layer: selected_cmp,
+    cmp_window_pass,
     max_tile_density: max_tile,
     min_tile_density: min_tile,
     tiles,

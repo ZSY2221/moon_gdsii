@@ -40,20 +40,21 @@ pub fn sample_cmos_nand2() -> GdsLibrary {
         path_type=2,
       ),
     ),
-    // Metal1 PMOS VDD ties & output routing
+    // Metal1 PMOS VDD ties & output routing (including NMOS right drain contact strap)
     Boundary(Boundary::rect(7, 0, 360, 3040, 680, 4200)),
     Boundary(Boundary::rect(7, 0, 2760, 3040, 3080, 4200)),
     Boundary(Boundary::rect(7, 0, 1560, 940, 1880, 3360)),
+    Boundary(Boundary::rect(7, 0, 1560, 940, 3080, 1260)),
     Boundary(Boundary::rect(7, 0, 360, 200, 680, 1260)),
-    // Layer 8: Via1 & Layer 9: Metal2 output strap
+    // Layer 8: Via1 & Layer 9: Metal2 output strap (width 260, pathtype 2 -> 50 DBU Via1 enclosure)
     Boundary(Boundary::rect(8, 0, 1640, 1980, 1800, 2140)),
     Path(
       Path::new(
         9,
         0,
         [Point::new(1720, 2060), Point::new(3400, 2060), Point::new(3400, 2500)],
-        width=220,
-        path_type=1,
+        width=260,
+        path_type=2,
       ),
     ),
     // Port labels
@@ -71,39 +72,32 @@ pub fn sample_cmos_nand2() -> GdsLibrary {
 ///|
 /// Builds a hierarchical 4x4 SRAM macro (`VIA_CELL -> BITCELL -> SRAM_4X4_TOP`)
 /// demonstrating `AREF` 2D cell tiling, rotated/reflected `SREF` periphery
-/// decoders, and wordline/bitline metal buses.
+/// decoders, wordline/bitline metal buses, and a DRC-clean guard ring.
 pub fn sample_sram_4x4() -> GdsLibrary {
   let via_cell = GdsCell::new("VIA_CELL", elements=[
-    Boundary(Boundary::rect(6, 0, 0, 0, 120, 120)),
-    Boundary(Boundary::rect(7, 0, -40, -40, 160, 160)),
+    Boundary(Boundary::rect(6, 0, 0, 0, 100, 100)),
+    Boundary(Boundary::rect(7, 0, -35, -35, 135, 135)),
   ])
   let bitcell = GdsCell::new("BITCELL", elements=[
-    // N-Well & Active
-    Boundary(Boundary::rect(1, 0, 0, 0, 1000, 800)),
-    Boundary(Boundary::rect(2, 0, 100, 120, 900, 320)),
-    Boundary(Boundary::rect(2, 0, 100, 480, 900, 680)),
-    // Poly gates
-    Boundary(Boundary::rect(3, 0, 260, 80, 380, 720)),
+    // N-Well (upper PMOS region) & Active (PMOS pull-up / NMOS pull-down)
+    Boundary(Boundary::rect(1, 0, 0, 460, 1000, 800)),
+    Boundary(Boundary::rect(2, 0, 80, 60, 920, 240)),
+    Boundary(Boundary::rect(2, 0, 80, 560, 920, 740)),
+    // Poly gates (120 nm wide, 160 nm spacing within & across rows)
+    Boundary(Boundary::rect(3, 0, 340, 80, 460, 720)),
     Boundary(Boundary::rect(3, 0, 620, 80, 740, 720)),
     // Wordline Metal1 & Bitline Metal2
     Boundary(Boundary::rect(7, 0, 0, 360, 1000, 440)),
-    Boundary(Boundary::rect(9, 0, 460, 0, 540, 800)),
-    // Mirrored & rotated VIA_CELL instances
-    Sref(Sref::new("VIA_CELL", Point::new(140, 160))),
-    Sref(
-      Sref::new(
-        "VIA_CELL",
-        Point::new(860, 640),
-        strans=Some(Strans::new(reflection_x=true)),
-        angle=Some(180.0),
-      ),
-    ),
+    Boundary(Boundary::rect(9, 0, 480, 0, 560, 800)),
+    // Lower & upper VIA_CELL instances (rotated 180 deg) with >= 125 nm M1 spacing
+    Sref(Sref::new("VIA_CELL", Point::new(120, 100))),
+    Sref(Sref::new("VIA_CELL", Point::new(880, 700), angle=Some(180.0))),
   ])
   let decoder = GdsCell::new("ROW_DEC_SLICE", elements=[
-    Boundary(Boundary::rect(2, 0, 0, 80, 600, 720)),
-    Boundary(Boundary::rect(3, 0, 220, 40, 340, 760)),
-    Boundary(Boundary::rect(7, 0, 100, 340, 700, 460)),
-    Text(Text::new(7, 1, Point::new(150, 400), "WL_DRV")),
+    Boundary(Boundary::rect(2, 0, 60, 120, 600, 680)),
+    Boundary(Boundary::rect(3, 0, 220, 80, 340, 720)),
+    Boundary(Boundary::rect(7, 0, 100, 360, 1000, 440)),
+    Text(Text::new(7, 1, Point::new(200, 400), "WL_DRV")),
   ])
   let top = GdsCell::new("SRAM_4X4_TOP", elements=[
     // 4x4 bitcell array via AREF
@@ -134,17 +128,18 @@ pub fn sample_sram_4x4() -> GdsLibrary {
         strans=Some(Strans::new(reflection_x=true)),
       ),
     ),
-    // Top power ring & I/O bus
+    // Closed Metal2 power guard ring (started on straight bottom segment so all 4 corners miter cleanly)
     Path(
       Path::new(
         9,
         0,
         [
-          Point::new(-200, -300),
+          Point::new(2500, -300),
           Point::new(5200, -300),
           Point::new(5200, 3500),
           Point::new(-200, 3500),
           Point::new(-200, -300),
+          Point::new(2500, -300),
         ],
         width=180,
         path_type=0,
@@ -156,45 +151,75 @@ pub fn sample_sram_4x4() -> GdsLibrary {
 }
 
 ///|
-/// Builds a binary `.gds` byte stream deliberately populated with tapeout defects
-/// (unclosed boundary, <4 vertex polygon, zero-area polygon, duplicate vertices,
-/// off-grid point, negative path width, dangling `SREF`, and cyclic `CELL_A <-> CELL_B`)
-/// for validating the tapeout conformance auditor and offline viewer diagnostics.
+/// Builds a binary `.gds` byte stream deliberately populated with tapeout audit
+/// defects (`GDS-E101..E106`, `GDS-W101..W104`) and 6 deterministic Manhattan
+/// DRC violations (`POLY.W.1`, `POLY.S.1`, `M1.W.1`, `M1.S.1`, `CO.E.M1`, `VIA1.E.M2`)
+/// organized across 4 spatial layout zones for verification and interactive inspection.
 pub fn sample_audit_defects() -> Bytes raise GdsError {
   let bad_cell = GdsCell::new("DEFECTIVE_TOP", elements=[
-    // Unclosed BOUNDARY + duplicate adjacent point + off-grid coordinate (103)
+    // Zone A (Top-Left): Stream/geometry/hierarchy defects
+    // Unclosed BOUNDARY + duplicate adjacent point + off-grid coordinate (203)
     Boundary(
       Boundary::new(7, 0, [
-        Point::new(0, 0),
-        Point::new(0, 0),
-        Point::new(103, 0),
-        Point::new(103, 200),
-        Point::new(0, 200),
+        Point::new(0, 2400),
+        Point::new(0, 2400),
+        Point::new(203, 2400),
+        Point::new(203, 2700),
+        Point::new(0, 2700),
       ]),
     ),
-    // < 4 vertices polygon
+    // < 4 vertices polygon (Layer 1)
     Boundary(
-      Boundary::new(3, 0, [
-        Point::new(300, 0),
-        Point::new(400, 0),
-        Point::new(300, 0),
+      Boundary::new(1, 0, [
+        Point::new(400, 2400),
+        Point::new(600, 2400),
+        Point::new(400, 2400),
       ]),
     ),
-    // Zero-area collinear polygon
+    // Zero-area collinear polygon (Layer 2)
     Boundary(
       Boundary::new(2, 0, [
-        Point::new(500, 0),
-        Point::new(700, 0),
-        Point::new(600, 0),
-        Point::new(500, 0),
+        Point::new(800, 2400),
+        Point::new(1000, 2400),
+        Point::new(900, 2400),
+        Point::new(800, 2400),
       ]),
     ),
-    // Negative path width
-    Path(Path::new(9, 0, [Point::new(0, 400), Point::new(500, 500)], width=-80)),
-    // Dangling SREF
-    Sref(Sref::new("MISSING_PAD_CELL", Point::new(800, 200))),
-    // Cyclic reference entry
-    Sref(Sref::new("CYCLE_A", Point::new(0, 600))),
+    // Negative path width + non-Manhattan diagonal path (Layer 10)
+    Path(
+      Path::new(10, 0, [Point::new(0, 2850), Point::new(600, 2950)], width=-80),
+    ),
+    // Dangling SREF & Cyclic reference entry
+    Sref(Sref::new("MISSING_PAD_CELL", Point::new(1400, 2600))),
+    Sref(Sref::new("CYCLE_A", Point::new(1400, 2000))),
+    // Zone B (Bottom-Left): MinWidth DRC violations (POLY.W.1=80<120, M1.W.1=50<80)
+    Boundary(Boundary::rect(1, 0, 0, 0, 1800, 1300)),
+    Boundary(Boundary::rect(2, 0, 100, 200, 1700, 1100)),
+    Boundary(Boundary::rect(3, 0, 400, 100, 480, 1200)),
+    Boundary(Boundary::rect(3, 0, 1200, 100, 1360, 1200)),
+    Boundary(Boundary::rect(7, 0, 900, 600, 1500, 650)),
+    // Zone C (Bottom-Right): MinSpacing DRC violations (M1.S.1=60<120, POLY.S.1=90<160)
+    Boundary(Boundary::rect(2, 0, 2300, 200, 4300, 1100)),
+    Boundary(Boundary::rect(7, 0, 2400, 400, 3100, 600)),
+    Boundary(Boundary::rect(7, 0, 2400, 660, 3100, 860)),
+    Boundary(Boundary::rect(3, 0, 3500, 100, 3660, 1200)),
+    Boundary(Boundary::rect(3, 0, 3750, 100, 3910, 1200)),
+    // Zone D (Top-Right): Enclosure DRC violations (CO.E.M1=10<30, VIA1.E.M2=10<30)
+    Boundary(Boundary::rect(1, 0, 2200, 1600, 4400, 3000)),
+    Boundary(Boundary::rect(2, 0, 2400, 1800, 4200, 2800)),
+    Boundary(Boundary::rect(6, 0, 2600, 2200, 2740, 2340)),
+    Boundary(Boundary::rect(7, 0, 2590, 2150, 2780, 2390)),
+    Boundary(Boundary::rect(8, 0, 3400, 2200, 3520, 2320)),
+    Boundary(Boundary::rect(7, 0, 3340, 2140, 3580, 2380)),
+    Boundary(Boundary::rect(9, 0, 3390, 2160, 3560, 2360)),
+    // Clean reference Via1 next to it for visual comparison
+    Boundary(Boundary::rect(8, 0, 3900, 2200, 4020, 2320)),
+    Boundary(Boundary::rect(7, 0, 3840, 2140, 4080, 2380)),
+    Boundary(Boundary::rect(9, 0, 3840, 2140, 4080, 2380)),
+    // Zone labels
+    Text(Text::new(9, 1, Point::new(880, 1220), "DEFECT_MW")),
+    Text(Text::new(9, 1, Point::new(3300, 1220), "DEFECT_SP")),
+    Text(Text::new(9, 1, Point::new(3300, 2850), "DEFECT_ENC")),
   ])
   let cyc_a = GdsCell::new("CYCLE_A", elements=[
     Boundary(Boundary::rect(1, 0, 0, 0, 200, 200)),

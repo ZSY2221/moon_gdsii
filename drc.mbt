@@ -221,8 +221,36 @@ fn is_manhattan_polygon(pts : Array[PointF]) -> Bool {
 }
 
 ///|
+fn merge_crossing_intervals(
+  crossings : Array[Double],
+) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  let mut j = 0
+  while j + 1 < crossings.length() {
+    let lo = crossings[j]
+    let hi = crossings[j + 1]
+    if hi - lo > 1.0e-6 {
+      if out.is_empty() {
+        out.push((lo, hi))
+      } else {
+        let last = out.length() - 1
+        if lo <= out[last].1 + 1.0e-6 {
+          let new_hi = if hi > out[last].1 { hi } else { out[last].1 }
+          out[last] = (out[last].0, new_hi)
+        } else {
+          out.push((lo, hi))
+        }
+      }
+    }
+    j = j + 2
+  }
+  out
+}
+
+///|
 /// Measures exact minimum orthogonal span width for a Manhattan polygon via
-/// vertical and horizontal slab scanlines (catching narrow legs inside L/U/path shapes).
+/// vertical and horizontal slab scanlines with touching-interval merging so
+/// GDSII keyhole slits never split valid width spans.
 fn measure_polygon_min_width(pts : Array[PointF], bb : BBox) -> Double {
   if !is_manhattan_polygon(pts) {
     let w = bb.width()
@@ -258,13 +286,11 @@ fn measure_polygon_min_width(pts : Array[PointF], bb : BBox) -> Double {
       }
     }
     crossings.sort_by(fn(u, v) { u.compare(v) })
-    let mut j = 0
-    while j + 1 < crossings.length() {
-      let span = crossings[j + 1] - crossings[j]
+    for iv in merge_crossing_intervals(crossings) {
+      let span = iv.1 - iv.0
       if span > 1.0e-6 && span < min_w {
         min_w = span
       }
-      j = j + 2
     }
   }
   // Horizontal spans across each Y slab
@@ -283,13 +309,11 @@ fn measure_polygon_min_width(pts : Array[PointF], bb : BBox) -> Double {
       }
     }
     crossings.sort_by(fn(u, v) { u.compare(v) })
-    let mut j = 0
-    while j + 1 < crossings.length() {
-      let span = crossings[j + 1] - crossings[j]
+    for iv in merge_crossing_intervals(crossings) {
+      let span = iv.1 - iv.0
       if span > 1.0e-6 && span < min_w {
         min_w = span
       }
-      j = j + 2
     }
   }
   min_w
@@ -438,9 +462,198 @@ fn query_grid(
 }
 
 ///|
+priv struct MergedDrcItem {
+  points : Array[PointF]
+  bbox : BBox
+  orig_indices : Array[Int32]
+}
+
+///|
+fn bboxes_touch_or_overlap(a : BBox, b : BBox) -> Bool {
+  a.min_x <= b.max_x + 1.0e-4 &&
+  a.max_x >= b.min_x - 1.0e-4 &&
+  a.min_y <= b.max_y + 1.0e-4 &&
+  a.max_y >= b.min_y - 1.0e-4
+}
+
+///|
+fn is_axis_rect_pts(pts : Array[PointF], bb : BBox) -> Bool {
+  let clean : Array[PointF] = []
+  for p in pts {
+    if clean.is_empty() {
+      clean.push(p)
+    } else {
+      let last = clean[clean.length() - 1]
+      if (p.x - last.x).abs() > 1.0e-6 || (p.y - last.y).abs() > 1.0e-6 {
+        clean.push(p)
+      }
+    }
+  }
+  if clean.length() > 1 {
+    let first = clean[0]
+    let last = clean[clean.length() - 1]
+    if (first.x - last.x).abs() <= 1.0e-6 && (first.y - last.y).abs() <= 1.0e-6 {
+      let _ = clean.pop()
+    }
+  }
+  if clean.length() != 4 {
+    return false
+  }
+  for p in clean {
+    let on_x = (p.x - bb.min_x).abs() <= 1.0e-4 ||
+      (p.x - bb.max_x).abs() <= 1.0e-4
+    let on_y = (p.y - bb.min_y).abs() <= 1.0e-4 ||
+      (p.y - bb.max_y).abs() <= 1.0e-4
+    if !(on_x && on_y) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn closest_pt_on_seg(p : PointF, a : PointF, b : PointF) -> (Double, PointF) {
+  let dx = b.x - a.x
+  let dy = b.y - a.y
+  let l2 = dx * dx + dy * dy
+  if l2 <= 1.0e-12 {
+    let d = ((p.x - a.x) * (p.x - a.x) + (p.y - a.y) * (p.y - a.y)).sqrt()
+    return (d, a)
+  }
+  let mut t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2
+  if t < 0.0 {
+    t = 0.0
+  } else if t > 1.0 {
+    t = 1.0
+  }
+  let q = PointF::new(a.x + t * dx, a.y + t * dy)
+  let d = ((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)).sqrt()
+  (d, q)
+}
+
+///|
+fn poly_edge_distance(
+  pts_a : Array[PointF],
+  pts_b : Array[PointF],
+) -> (Double, BBox) {
+  let na = pts_a.length()
+  let nb = pts_b.length()
+  let mut best_d = 1.0e30
+  let mut best_pa = pts_a[0]
+  let mut best_pb = pts_b[0]
+  for i = 0; i < na; i = i + 1 {
+    let a0 = pts_a[i]
+    let a1 = pts_a[(i + 1) % na]
+    if (a1.x - a0.x).abs() <= 1.0e-9 && (a1.y - a0.y).abs() <= 1.0e-9 {
+      continue
+    }
+    for j = 0; j < nb; j = j + 1 {
+      let b0 = pts_b[j]
+      let b1 = pts_b[(j + 1) % nb]
+      if (b1.x - b0.x).abs() <= 1.0e-9 && (b1.y - b0.y).abs() <= 1.0e-9 {
+        continue
+      }
+      let (d1, q1) = closest_pt_on_seg(a0, b0, b1)
+      if d1 < best_d {
+        best_d = d1
+        best_pa = a0
+        best_pb = q1
+      }
+      let (d2, q2) = closest_pt_on_seg(a1, b0, b1)
+      if d2 < best_d {
+        best_d = d2
+        best_pa = a1
+        best_pb = q2
+      }
+      let (d3, q3) = closest_pt_on_seg(b0, a0, a1)
+      if d3 < best_d {
+        best_d = d3
+        best_pa = q3
+        best_pb = b0
+      }
+      let (d4, q4) = closest_pt_on_seg(b1, a0, a1)
+      if d4 < best_d {
+        best_d = d4
+        best_pa = q4
+        best_pb = b1
+      }
+    }
+  }
+  let x0 = if best_pa.x < best_pb.x { best_pa.x } else { best_pb.x }
+  let x1 = if best_pa.x > best_pb.x { best_pa.x } else { best_pb.x }
+  let y0 = if best_pa.y < best_pb.y { best_pa.y } else { best_pb.y }
+  let y1 = if best_pa.y > best_pb.y { best_pa.y } else { best_pb.y }
+  (best_d, BBox::new(x0, y0, x1, y1))
+}
+
+///|
+fn try_pts_to_int(pts : Array[PointF]) -> Array[Point]? {
+  if !is_manhattan_polygon(pts) {
+    return None
+  }
+  let out : Array[Point] = Array(capacity=pts.length())
+  for p in pts {
+    let rx = p.x.round()
+    let ry = p.y.round()
+    if (p.x - rx).abs() > 1.0e-4 || (p.y - ry).abs() > 1.0e-4 {
+      return None
+    }
+    out.push(Point::new(rx.to_int(), ry.to_int()))
+  }
+  Some(out)
+}
+
+///|
+fn try_bbox_to_int(bb : BBox) -> (Int32, Int32, Int32, Int32)? {
+  let rx0 = bb.min_x.round()
+  let ry0 = bb.min_y.round()
+  let rx1 = bb.max_x.round()
+  let ry1 = bb.max_y.round()
+  if (bb.min_x - rx0).abs() > 1.0e-4 ||
+    (bb.min_y - ry0).abs() > 1.0e-4 ||
+    (bb.max_x - rx1).abs() > 1.0e-4 ||
+    (bb.max_y - ry1).abs() > 1.0e-4 {
+    return None
+  }
+  Some((rx0.to_int(), ry0.to_int(), rx1.to_int(), ry1.to_int()))
+}
+
+///|
+fn expanded_rect_poly(
+  rect : (Int32, Int32, Int32, Int32),
+  margin : Int32,
+) -> Array[Point] {
+  let x0 = rect.0 - margin
+  let y0 = rect.1 - margin
+  let x1 = rect.2 + margin
+  let y1 = rect.3 + margin
+  [
+    Point::new(x0, y0),
+    Point::new(x1, y0),
+    Point::new(x1, y1),
+    Point::new(x0, y1),
+    Point::new(x0, y0),
+  ]
+}
+
+///|
+fn rect_enclosed_by_int_poly(
+  rect : (Int32, Int32, Int32, Int32),
+  margin : Int32,
+  outer : Array[Point],
+) -> Bool {
+  let box_arr = [expanded_rect_poly(rect, margin)]
+  let no = simplify_orth_ring(outer)
+  if no.is_empty() {
+    return false
+  }
+  boolean_op_normalized(box_arr, [no], Difference).is_empty()
+}
+
+///|
 /// Runs configurable Manhattan DRC rules (`MinWidth`, `MinSpacing`, `Enclosure`)
-/// against the flattened geometry of `cell_name`, using a spatial grid index for
-/// pairwise spacing and enclosure lookups.
+/// against union-merged flattened geometry of `cell_name`, using a spatial grid
+/// index for pairwise spacing and enclosure lookups.
 ///
 /// ```mbt check
 /// test {
@@ -456,22 +669,41 @@ pub fn check_drc(
   let flat = flatten_cell(
     lib,
     cell_name,
-    options=FlattenOptions::new(allow_dangling=true),
+    options=FlattenOptions::new(allow_dangling=true, break_cycles=true),
   )
-  let by_layer : Map[(Int32, Int32), Array[(Int32, BBox)]] = Map([])
+  let raw_by_layer : Map[(Int32, Int32), Array[(Int32, Array[PointF], BBox)]] = Map([],
+  )
   for idx, poly in flat.polygons {
     if BBox::from_points(poly.points) is Some(bb) {
       let key = (poly.layer, poly.datatype)
-      match by_layer.get(key) {
-        Some(arr) => arr.push((idx, bb))
-        None => by_layer[key] = [(idx, bb)]
+      match raw_by_layer.get(key) {
+        Some(arr) => arr.push((idx, poly.points, bb))
+        None => raw_by_layer[key] = [(idx, poly.points, bb)]
       }
     }
+  }
+  let merged_by_layer : Map[(Int32, Int32), Array[MergedDrcItem]] = Map([])
+  for key, raws in raw_by_layer {
+    let raw_pts : Array[Array[PointF]] = raws.map(fn(r) { r.1 })
+    let merged_pts = union_layer_f(raw_pts)
+    let items : Array[MergedDrcItem] = Array(capacity=merged_pts.length())
+    for mp in merged_pts {
+      if BBox::from_points(mp) is Some(mbb) {
+        let origs : Array[Int32] = []
+        for r in raws {
+          if bboxes_touch_or_overlap(mbb, r.2) {
+            origs.push(r.0)
+          }
+        }
+        items.push({ points: mp, bbox: mbb, orig_indices: origs, })
+      }
+    }
+    merged_by_layer[key] = items
   }
   let violations : Array[DrcViolation] = []
   for rule in rules {
     let key = (rule.layer, rule.datatype)
-    let items = by_layer.get(key).unwrap_or([])
+    let items = merged_by_layer.get(key).unwrap_or([])
     if items.is_empty() {
       continue
     }
@@ -479,8 +711,7 @@ pub fn check_drc(
     match rule.kind {
       MinWidth =>
         for item in items {
-          let (pidx, bb) = item
-          let w = measure_polygon_min_width(flat.polygons[pidx].points, bb)
+          let w = measure_polygon_min_width(item.points, item.bbox)
           if w < thresh - 1.0e-6 {
             violations.push({
               rule_name: rule.rule_name,
@@ -489,8 +720,8 @@ pub fn check_drc(
               datatype: rule.datatype,
               measured_dbu: w,
               threshold_dbu: rule.threshold_dbu,
-              bbox: bb,
-              poly_indices: [pidx],
+              bbox: item.bbox,
+              poly_indices: item.orig_indices,
               message: rule.rule_name +
               ": width " +
               w.round().to_int().to_string() +
@@ -504,18 +735,33 @@ pub fn check_drc(
         let cell_sz = if thresh > 50.0 { thresh * 2.0 } else { 100.0 }
         let grid : Map[(Int32, Int32), Array[Int32]] = Map([])
         for local_i, item in items {
-          insert_grid(grid, local_i, item.1, thresh, cell_sz)
+          insert_grid(grid, local_i, item.bbox, thresh, cell_sz)
         }
         for i, item_a in items {
-          let (pidx_a, bb_a) = item_a
-          let cands = query_grid(grid, bb_a, thresh, cell_sz)
+          let is_rect_a = is_axis_rect_pts(item_a.points, item_a.bbox)
+          let cands = query_grid(grid, item_a.bbox, thresh, cell_sz)
           for j in cands {
             if j <= i {
               continue
             }
-            let (pidx_b, bb_b) = items[j]
-            let (gap, gap_box) = bbox_gap(bb_a, bb_b)
+            let item_b = items[j]
+            let (bgap, bbox_gbox) = bbox_gap(item_a.bbox, item_b.bbox)
+            if bgap >= thresh - 1.0e-6 {
+              continue
+            }
+            let (gap, gap_box) = if is_rect_a &&
+              is_axis_rect_pts(item_b.points, item_b.bbox) {
+              (bgap, bbox_gbox)
+            } else {
+              poly_edge_distance(item_a.points, item_b.points)
+            }
             if gap > 1.0e-6 && gap < thresh - 1.0e-6 {
+              let combined_idx : Array[Int32] = item_a.orig_indices.copy()
+              for oi in item_b.orig_indices {
+                if !combined_idx.contains(oi) {
+                  combined_idx.push(oi)
+                }
+              }
               violations.push({
                 rule_name: rule.rule_name,
                 kind: MinSpacing,
@@ -524,7 +770,7 @@ pub fn check_drc(
                 measured_dbu: gap,
                 threshold_dbu: rule.threshold_dbu,
                 bbox: gap_box,
-                poly_indices: [pidx_a, pidx_b],
+                poly_indices: combined_idx,
                 message: rule.rule_name +
                 ": spacing " +
                 gap.round().to_int().to_string() +
@@ -538,69 +784,127 @@ pub fn check_drc(
       }
       Enclosure => {
         let enc_key = (rule.enclosing_layer, rule.enclosing_datatype)
-        let outers = by_layer.get(enc_key).unwrap_or([])
+        let outers = merged_by_layer.get(enc_key).unwrap_or([])
         let cell_sz = if thresh > 50.0 { thresh * 4.0 } else { 200.0 }
         let grid : Map[(Int32, Int32), Array[Int32]] = Map([])
         for oi, o_item in outers {
-          insert_grid(grid, oi, o_item.1, thresh, cell_sz)
+          insert_grid(grid, oi, o_item.bbox, thresh, cell_sz)
         }
         for item in items {
-          let (pidx, vb) = item
+          let vb = item.bbox
           let cands = query_grid(grid, vb, 1.0, cell_sz)
           let via_center = PointF::new(
             0.5 * (vb.min_x + vb.max_x),
             0.5 * (vb.min_y + vb.max_y),
           )
+          let vb_int_opt = try_bbox_to_int(vb)
           let mut best_margin = 0.0
           let mut passed = false
           for oi in cands {
-            let (opidx, ob) = outers[oi]
-            let opts = flat.polygons[opidx].points
-            if !point_in_or_on_polygon(via_center, opts) {
+            let o_item = outers[oi]
+            let ob = o_item.bbox
+            let opts = o_item.points
+            if !bboxes_touch_or_overlap(vb, ob) {
               continue
             }
-            let m_l = vb.min_x - ob.min_x
-            let m_r = ob.max_x - vb.max_x
-            let m_b = vb.min_y - ob.min_y
-            let m_t = ob.max_y - vb.max_y
-            let mut m = m_l
-            if m_r < m {
-              m = m_r
-            }
-            if m_b < m {
-              m = m_b
-            }
-            if m_t < m {
-              m = m_t
-            }
-            // For non-rectangular enclosing polygons (e.g. L-shaped PATH), check expanded 4 corners lie inside outer polygon
-            if m >= thresh - 1.0e-6 {
-              let c0 = PointF::new(
-                vb.min_x - thresh + 1.0e-4,
-                vb.min_y - thresh + 1.0e-4,
-              )
-              let c1 = PointF::new(
-                vb.max_x + thresh - 1.0e-4,
-                vb.min_y - thresh + 1.0e-4,
-              )
-              let c2 = PointF::new(
-                vb.max_x + thresh - 1.0e-4,
-                vb.max_y + thresh - 1.0e-4,
-              )
-              let c3 = PointF::new(
-                vb.min_x - thresh + 1.0e-4,
-                vb.max_y + thresh - 1.0e-4,
-              )
-              if point_in_or_on_polygon(c0, opts) &&
-                point_in_or_on_polygon(c1, opts) &&
-                point_in_or_on_polygon(c2, opts) &&
-                point_in_or_on_polygon(c3, opts) {
+            if is_axis_rect_pts(opts, ob) {
+              let m_l = vb.min_x - ob.min_x
+              let m_r = ob.max_x - vb.max_x
+              let m_b = vb.min_y - ob.min_y
+              let m_t = ob.max_y - vb.max_y
+              let mut m = m_l
+              if m_r < m {
+                m = m_r
+              }
+              if m_b < m {
+                m = m_b
+              }
+              if m_t < m {
+                m = m_t
+              }
+              if m >= thresh - 1.0e-6 {
                 best_margin = m
                 passed = true
                 break
+              } else if m > best_margin {
+                best_margin = m
               }
-            } else if m > best_margin {
-              best_margin = m
+            } else if vb_int_opt is Some(vb_rect) &&
+              try_pts_to_int(opts) is Some(outer_int) {
+              if !rect_enclosed_by_int_poly(vb_rect, 0, outer_int) {
+                continue
+              }
+              if rect_enclosed_by_int_poly(
+                  vb_rect,
+                  rule.threshold_dbu,
+                  outer_int,
+                ) {
+                best_margin = thresh
+                passed = true
+                break
+              }
+              let mut lo = 0
+              let mut hi = rule.threshold_dbu - 1
+              let mut best_i = 0
+              while lo <= hi {
+                let mid = (lo + hi) / 2
+                if rect_enclosed_by_int_poly(vb_rect, mid, outer_int) {
+                  best_i = mid
+                  lo = mid + 1
+                } else {
+                  hi = mid - 1
+                }
+              }
+              let m_f = best_i.to_double()
+              if m_f > best_margin {
+                best_margin = m_f
+              }
+            } else {
+              if !point_in_or_on_polygon(via_center, opts) {
+                continue
+              }
+              let m_l = vb.min_x - ob.min_x
+              let m_r = ob.max_x - vb.max_x
+              let m_b = vb.min_y - ob.min_y
+              let m_t = ob.max_y - vb.max_y
+              let mut m = m_l
+              if m_r < m {
+                m = m_r
+              }
+              if m_b < m {
+                m = m_b
+              }
+              if m_t < m {
+                m = m_t
+              }
+              if m >= thresh - 1.0e-6 {
+                let c0 = PointF::new(
+                  vb.min_x - thresh + 1.0e-4,
+                  vb.min_y - thresh + 1.0e-4,
+                )
+                let c1 = PointF::new(
+                  vb.max_x + thresh - 1.0e-4,
+                  vb.min_y - thresh + 1.0e-4,
+                )
+                let c2 = PointF::new(
+                  vb.max_x + thresh - 1.0e-4,
+                  vb.max_y + thresh - 1.0e-4,
+                )
+                let c3 = PointF::new(
+                  vb.min_x - thresh + 1.0e-4,
+                  vb.max_y + thresh - 1.0e-4,
+                )
+                if point_in_or_on_polygon(c0, opts) &&
+                  point_in_or_on_polygon(c1, opts) &&
+                  point_in_or_on_polygon(c2, opts) &&
+                  point_in_or_on_polygon(c3, opts) {
+                  best_margin = m
+                  passed = true
+                  break
+                }
+              } else if m > best_margin {
+                best_margin = m
+              }
             }
           }
           let measured = if best_margin < 0.0 { 0.0 } else { best_margin }
@@ -613,7 +917,7 @@ pub fn check_drc(
               measured_dbu: measured,
               threshold_dbu: rule.threshold_dbu,
               bbox: vb,
-              poly_indices: [pidx],
+              poly_indices: item.orig_indices,
               message: rule.rule_name +
               ": enclosure by (" +
               rule.enclosing_layer.to_string() +

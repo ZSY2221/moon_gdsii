@@ -1,9 +1,9 @@
 # Bidirectional Cross-Validation Report (`ZSY2221/gdsii` vs Python `gdstk`)
 
-- **Date**: `2026-12-08 13:45:31`
+- **Date**: `2026-12-08 19:21:26`
 - **External Oracle**: `gdstk 1.0.2` (Python 3.12.10)
 - **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)
-- **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 4/4, Suite C: 16/16, 0 errors, 0 panics)
+- **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 5/5, Suite C: 16/16, Suite D: 7/7, 0 errors, 0 panics)
 
 ## Summary Accuracy Metrics
 
@@ -11,7 +11,7 @@
 - Max flattened bounding-box delta (exact geometry cases, DBU): `0.000e+00` (threshold `< 1e-6`)
 - Max flattened bounding-box delta (`PATHTYPE=1` round-cap chordal vs `gdstk` 0.01 um tolerance, DBU): `1.025e+00`
 - Max per-layer area delta (Suite A, non-round-cap `user_unit^2`): `8.527e-14` (threshold `< 1e-9`)
-- Max per-layer area delta (Suite B readback): `4.441e-15` (threshold `< 1e-9`)
+- Max per-layer area delta (Suite B readback): `1.421e-14` (threshold `< 1e-9`)
 
 ## Suite A: `gdstk.write_gds` -> MoonBit (`wasm-gc` & `js`) Decode / Flatten / Density
 
@@ -37,6 +37,7 @@
 | --- | ---: | ---: | --- |
 | `B01_mbt_cmos_nand2` | 1 | `1.78e-15` | PASS (`gdstk.read_gds` + roundtrip) |
 | `B02_mbt_sram_4x4` | 4 | `4.44e-15` | PASS (`gdstk.read_gds` + roundtrip) |
+| `B05_mbt_ring_oscillator` | 2 | `1.42e-14` | PASS (`gdstk.read_gds` + roundtrip) |
 | `B03_custom_json_to_gds` | 2 | `6.66e-16` | PASS (`gdstk.read_gds` + roundtrip) |
 | `B04_flat_filtered_export` | 1 | `4.44e-15` | PASS (`gdstk.read_gds` + roundtrip) |
 
@@ -60,6 +61,18 @@
 | `C14_defect_sample_cycle` | `GDS-E105` | 6 | 4 | PASS (0 panics on wasm-gc & js) |
 | `C15_defect_sample_dangling` | `GDS-E106` | 6 | 4 | PASS (0 panics on wasm-gc & js) |
 | `C16_deterministic_garbage` | `GDS-E002` | 2 | 0 | PASS (0 panics on wasm-gc & js) |
+
+## Suite D: Deterministic Manhattan DRC & Binary `REAL8` Inspector Verification
+
+| Case | Rules Checked | Violations | Observed Details | Status |
+| --- | ---: | ---: | --- | --- |
+| `D01_mbt_ring_osc_drc_clean` | 13 | 0 | `PASS (wasm-gc == js)` | PASS (wasm-gc == js) |
+| `D02_mbt_sram_4x4_drc_spacing` | 13 | 31 | `PASS (wasm-gc == js)` | PASS (wasm-gc == js) |
+| `D03_mbt_nand2_drc_enclosure` | 13 | 2 | `PASS (wasm-gc == js)` | PASS (wasm-gc == js) |
+| `D04_gdstk_min_width_lshape` | 13 | 2 | `POLY=90/120, M1=60/80 DBU` | PASS (wasm-gc == js) |
+| `D05_gdstk_min_spacing` | 13 | 1 | `M1 gap=80/120 DBU` | PASS (wasm-gc == js) |
+| `D06_gdstk_via_enclosure` | 13 | 3 | `M1=0,15/30; M2=0/30` | PASS (wasm-gc == js) |
+| `D07_binary_real8_inspect` | 2 | 0 | `hex=3E4189374BC6A7F0 (0.001)` | PASS (wasm-gc == js) |
 
 ## Reproduction Command
 

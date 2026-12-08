@@ -337,6 +337,7 @@ def run_suite_b(bridge: BridgeClient):
         for idx, name, target_cell in [
             (0, "B01_mbt_cmos_nand2", "NAND2_X1"),
             (1, "B02_mbt_sram_4x4", "SRAM_4X4_TOP"),
+            (3, "B05_mbt_ring_oscillator", "RING_OSC_5_TOP"),
         ]:
             st, gds_bytes = bridge.call("wasm-gc", 4, b"", arg0=idx)
             assert st == 0
@@ -470,7 +471,105 @@ def run_suite_c(bridge: BridgeClient):
     return summary
 
 
-def write_report(rows_a, rows_b, rows_c):
+def run_suite_d(bridge: BridgeClient):
+    summary = []
+
+    def check_drc_both(gds_bytes: bytes, target_cell: str, case_name: str):
+        outs = {}
+        for engine in ["wasm-gc", "js"]:
+            st1, dec_out = bridge.call(engine, 1, gds_bytes, arg0=5)
+            assert st1 == 0, f"[{case_name}/{engine}] decode failed"
+            dec = json.loads(dec_out.decode("utf-8"))
+            idx = [c["name"] for c in dec["cells"]].index(target_cell)
+            st8, drc_out = bridge.call(engine, 8, gds_bytes, arg0=idx)
+            assert st8 == 0, f"[{case_name}/{engine}] cmd=8 failed: {drc_out.decode('utf-8', 'replace')}"
+            outs[engine] = json.loads(drc_out.decode("utf-8"))["drc"]
+        assert outs["wasm-gc"] == outs["js"], f"[{case_name}] wasm-gc vs js DRC mismatch"
+        return outs["wasm-gc"]
+
+    # D01..D03: Built-in MoonBit IC macros
+    for idx, name, cell_name, exp_cnt in [
+        (3, "D01_mbt_ring_osc_drc_clean", "RING_OSC_5_TOP", 0),
+        (1, "D02_mbt_sram_4x4_drc_spacing", "SRAM_4X4_TOP", 31),
+        (0, "D03_mbt_nand2_drc_enclosure", "NAND2_X1", 2),
+    ]:
+        st, gds_bytes = bridge.call("wasm-gc", 4, b"", arg0=idx)
+        assert st == 0
+        drc = check_drc_both(gds_bytes, cell_name, name)
+        assert drc["rules_checked"] == 13
+        assert drc["violation_count"] == exp_cnt, f"{name} expected {exp_cnt}, got {drc['violation_count']}"
+        if idx == 1:
+            rules = {v["rule_name"] for v in drc["violations"]}
+            assert rules == {"POLY.S.1", "M1.S.1"}
+        if idx == 0:
+            rules = [v["rule_name"] for v in drc["violations"]]
+            assert rules == ["CO.E.M1", "VIA1.E.M2"]
+        summary.append((name, drc["rules_checked"], drc["violation_count"], "PASS (wasm-gc == js)"))
+
+    with tempfile.TemporaryDirectory() as td:
+        # D04: gdstk L-shaped MinWidth (60 nm arm < 80 nm) + narrow Poly (90 nm < 120 nm)
+        lib4 = gdstk.Library(name="DRC_MW", unit=1e-6, precision=1e-9)
+        top4 = lib4.new_cell("TOP")
+        top4.add(gdstk.Polygon([(0.0, 0.0), (1.0, 0.0), (1.0, 0.06), (0.2, 0.06), (0.2, 1.0), (0.0, 1.0)], layer=7, datatype=0))
+        top4.add(gdstk.rectangle((2.0, 0.0), (2.09, 0.5), layer=3, datatype=0))
+        p4 = pathlib.Path(td) / "d04.gds"
+        lib4.write_gds(str(p4))
+        drc4 = check_drc_both(p4.read_bytes(), "TOP", "D04_gdstk_min_width_lshape")
+        assert drc4["violation_count"] == 2
+        got4 = {v["rule_name"]: v["measured_dbu"] for v in drc4["violations"]}
+        assert abs(got4["POLY.W.1"] - 90.0) < 1e-6 and abs(got4["M1.W.1"] - 60.0) < 1e-6
+        summary.append(("D04_gdstk_min_width_lshape", drc4["rules_checked"], drc4["violation_count"], "POLY=90/120, M1=60/80 DBU"))
+
+        # D05: gdstk MinSpacing (80 nm gap < 120 nm), touching (0 gap), far (500 nm)
+        lib5 = gdstk.Library(name="DRC_SP", unit=1e-6, precision=1e-9)
+        top5 = lib5.new_cell("TOP")
+        top5.add(gdstk.rectangle((0.0, 0.0), (0.2, 0.2), layer=7, datatype=0))
+        top5.add(gdstk.rectangle((0.28, 0.0), (0.48, 0.2), layer=7, datatype=0))
+        top5.add(gdstk.rectangle((2.0, 0.0), (2.2, 0.2), layer=7, datatype=0))
+        top5.add(gdstk.rectangle((2.2, 0.0), (2.4, 0.2), layer=7, datatype=0))
+        top5.add(gdstk.rectangle((3.0, 0.0), (3.2, 0.2), layer=7, datatype=0))
+        p5 = pathlib.Path(td) / "d05.gds"
+        lib5.write_gds(str(p5))
+        drc5 = check_drc_both(p5.read_bytes(), "TOP", "D05_gdstk_min_spacing")
+        assert drc5["violation_count"] == 1
+        assert drc5["violations"][0]["rule_name"] == "M1.S.1"
+        assert abs(drc5["violations"][0]["measured_dbu"] - 80.0) < 1e-6
+        summary.append(("D05_gdstk_min_spacing", drc5["rules_checked"], drc5["violation_count"], "M1 gap=80/120 DBU"))
+
+        # D06: gdstk Via1 Enclosure (uncovered M1+M2, 15 nm M1 margin, and clean 50 nm via)
+        lib6 = gdstk.Library(name="DRC_ENC", unit=1e-6, precision=1e-9)
+        top6 = lib6.new_cell("TOP")
+        top6.add(gdstk.rectangle((0.0, 0.0), (0.1, 0.1), layer=8, datatype=0))
+        top6.add(gdstk.rectangle((1.0, 0.0), (1.1, 0.1), layer=8, datatype=0))
+        top6.add(gdstk.rectangle((0.985, -0.05), (1.15, 0.15), layer=7, datatype=0))
+        top6.add(gdstk.rectangle((0.95, -0.05), (1.15, 0.15), layer=9, datatype=0))
+        top6.add(gdstk.rectangle((2.0, 0.0), (2.1, 0.1), layer=8, datatype=0))
+        top6.add(gdstk.rectangle((1.95, -0.05), (2.15, 0.15), layer=7, datatype=0))
+        top6.add(gdstk.rectangle((1.95, -0.05), (2.15, 0.15), layer=9, datatype=0))
+        p6 = pathlib.Path(td) / "d06.gds"
+        lib6.write_gds(str(p6))
+        drc6 = check_drc_both(p6.read_bytes(), "TOP", "D06_gdstk_via_enclosure")
+        assert drc6["violation_count"] == 3
+        meas = sorted((v["rule_name"], round(v["measured_dbu"], 3)) for v in drc6["violations"])
+        assert meas == [("VIA1.E.M1", 0.0), ("VIA1.E.M1", 15.0), ("VIA1.E.M2", 0.0)], meas
+        summary.append(("D06_gdstk_via_enclosure", drc6["rules_checked"], drc6["violation_count"], "M1=0,15/30; M2=0/30"))
+
+    # D07: Binary record stream & IBM REAL8 UNITS inspection
+    _, osc_gds = bridge.call("wasm-gc", 4, b"", arg0=3)
+    res_w = json.loads(bridge.call("wasm-gc", 9, osc_gds, arg0=0, arg1=32)[1].decode("utf-8"))
+    res_j = json.loads(bridge.call("js", 9, osc_gds, arg0=0, arg1=32)[1].decode("utf-8"))
+    assert res_w == res_j
+    u_info = res_w["units_real8"]
+    assert u_info is not None
+    assert len(u_info["user_unit"]["hex"]) == 16
+    assert abs(u_info["user_unit"]["value"] - 0.001) < 1e-18
+    assert abs(u_info["meters_per_dbu"]["value"] - 1e-9) < 1e-24
+    assert res_w["records"][0]["record_type"] == "Header"
+    summary.append(("D07_binary_real8_inspect", 2, 0, f"hex={u_info['user_unit']['hex']} (0.001)"))
+    return summary
+
+
+def write_report(rows_a, rows_b, rows_c, rows_d):
     max_uu = max(max(r[1]["wasm-gc"]["uu_err"], r[1]["js"]["uu_err"]) for r in rows_a)
     max_bb_exact = max(
         max(r[1]["wasm-gc"]["bbox_err_dbu"], r[1]["js"]["bbox_err_dbu"])
@@ -491,7 +590,7 @@ def write_report(rows_a, rows_b, rows_c):
         f"- **Date**: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`",
         f"- **External Oracle**: `gdstk {gdstk.__version__}` (Python {sys.version.split()[0]})",
         "- **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)",
-        f"- **Result**: **ALL PASSED** (Suite A: {len(rows_a)}/{len(rows_a)}, Suite B: {len(rows_b)}/{len(rows_b)}, Suite C: {len(rows_c)}/{len(rows_c)}, 0 errors, 0 panics)",
+        f"- **Result**: **ALL PASSED** (Suite A: {len(rows_a)}/{len(rows_a)}, Suite B: {len(rows_b)}/{len(rows_b)}, Suite C: {len(rows_c)}/{len(rows_c)}, Suite D: {len(rows_d)}/{len(rows_d)}, 0 errors, 0 panics)",
         "",
         "## Summary Accuracy Metrics",
         "",
@@ -531,6 +630,15 @@ def write_report(rows_a, rows_b, rows_c):
         lines.append(f"| `{name}` | `{code}` | {ec} | {wc} | PASS (0 panics on wasm-gc & js) |")
     lines += [
         "",
+        "## Suite D: Deterministic Manhattan DRC & Binary `REAL8` Inspector Verification",
+        "",
+        "| Case | Rules Checked | Violations | Observed Details | Status |",
+        "| --- | ---: | ---: | --- | --- |",
+    ]
+    for name, rcnt, vcnt, details in rows_d:
+        lines.append(f"| `{name}` | {rcnt} | {vcnt} | `{details}` | PASS (wasm-gc == js) |")
+    lines += [
+        "",
         "## Reproduction Command",
         "",
         "```powershell",
@@ -546,10 +654,11 @@ def main():
         rows_a = run_suite_a(bridge)
         rows_b = run_suite_b(bridge)
         rows_c = run_suite_c(bridge)
+        rows_d = run_suite_d(bridge)
     finally:
         bridge.close()
-    write_report(rows_a, rows_b, rows_c)
-    print(f"ORACLE PASS: SuiteA={len(rows_a)}, SuiteB={len(rows_b)}, SuiteC={len(rows_c)}, gdstk={gdstk.__version__}")
+    write_report(rows_a, rows_b, rows_c, rows_d)
+    print(f"ORACLE PASS: SuiteA={len(rows_a)}, SuiteB={len(rows_b)}, SuiteC={len(rows_c)}, SuiteD={len(rows_d)}, gdstk={gdstk.__version__}")
     print(f"Report written to {REPORT_MD}")
 
 

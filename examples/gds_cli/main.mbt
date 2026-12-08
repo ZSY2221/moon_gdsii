@@ -49,6 +49,22 @@ fn summarize_lib(label : String, lib : @gdsii.GdsLibrary) -> Unit {
       }
     }
   }
+  let drc_res : Result[@gdsii.DrcReport, @gdsii.GdsError] = Ok(
+    @gdsii.check_drc(lib, top),
+  ) catch {
+    e => Err(e)
+  }
+  match drc_res {
+    Err(e) => println("DRC skipped: " + e.to_string())
+    Ok(drc) =>
+      println(
+        "DRC: " +
+        drc.rules_checked.to_string() +
+        " rules, " +
+        drc.violation_count.to_string() +
+        " violations",
+      )
+  }
   let enc_res : Result[Bytes, @gdsii.GdsError] = Ok(@gdsii.encode_library(lib)) catch {
     e => Err(e)
   }
@@ -74,6 +90,7 @@ fn summarize_lib(label : String, lib : @gdsii.GdsLibrary) -> Unit {
 
 ///|
 fn main {
+  summarize_lib("5-Stage CMOS Ring Oscillator", @gdsii.sample_ring_oscillator())
   summarize_lib("CMOS NAND2 Standard Cell", @gdsii.sample_cmos_nand2())
   summarize_lib("Hierarchical 4x4 SRAM Macro", @gdsii.sample_sram_4x4())
   let defect_bytes_res : Result[Bytes, @gdsii.GdsError] = Ok(

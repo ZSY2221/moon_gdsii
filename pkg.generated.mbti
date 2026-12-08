@@ -17,6 +17,8 @@ pub fn decode_real8(BytesView) -> Double raise GdsError
 
 pub fn decode_real8_u64(UInt64) -> Double
 
+pub fn encode_library(GdsLibrary) -> Bytes raise GdsError
+
 pub fn encode_real8(Double) -> Bytes raise GdsError
 
 pub fn encode_real8_u64(Double) -> UInt64 raise GdsError

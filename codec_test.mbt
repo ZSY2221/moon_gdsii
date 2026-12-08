@@ -281,3 +281,193 @@ test "decode rejects malformed header, missing ENDLIB, and element errors" {
   }
   assert_true(r6 is Err(@gdsii.MissingRequiredRecord(_)))
 }
+
+///|
+test "roundtrip encode->decode preserves all elements, properties, and negative coordinates" {
+  let leaf = @gdsii.GdsCell::new("ODD_CELL!", elements=[
+    @gdsii.Boundary(
+      @gdsii.Boundary::new(
+        3,
+        1,
+        [
+          @gdsii.Point::new(-5000, -2500),
+          @gdsii.Point::new(5000, -2500),
+          @gdsii.Point::new(5000, 2500),
+          @gdsii.Point::new(-5000, 2500),
+          @gdsii.Point::new(-5000, -2500),
+        ],
+        elflags=Some(3),
+        plex=Some(-12),
+        properties=[
+          @gdsii.Property::new(1, "NET=CLK"),
+          @gdsii.Property::new(2, "ODD"),
+        ],
+      ),
+    ),
+    @gdsii.Path(
+      @gdsii.Path::new(
+        7,
+        0,
+        [
+          @gdsii.Point::new(-1000, 0),
+          @gdsii.Point::new(0, 0),
+          @gdsii.Point::new(0, 2000),
+        ],
+        width=-400,
+        path_type=4,
+        bgn_extn=Some(120),
+        end_extn=Some(240),
+      ),
+    ),
+    @gdsii.Path(
+      @gdsii.Path::new(
+        8,
+        0,
+        [@gdsii.Point::new(0, 0), @gdsii.Point::new(500, 0)],
+        width=100,
+        path_type=0,
+      ),
+    ),
+    @gdsii.Box(
+      @gdsii.Box::new(12, 5, [
+        @gdsii.Point::new(0, 0),
+        @gdsii.Point::new(20, 0),
+        @gdsii.Point::new(20, 20),
+        @gdsii.Point::new(0, 20),
+        @gdsii.Point::new(0, 0),
+      ]),
+    ),
+    @gdsii.Node(
+      @gdsii.Node::new(15, 2, [
+        @gdsii.Point::new(10, 10),
+        @gdsii.Point::new(30, 10),
+      ]),
+    ),
+    @gdsii.Text(
+      @gdsii.Text::new(
+        63,
+        1,
+        @gdsii.Point::new(-100, 300),
+        "PORT_A",
+        presentation=Some(@gdsii.TextPresentation::from_bits(0x0029)),
+        path_type=Some(1),
+        width=Some(50),
+        strans=Some(@gdsii.Strans::new(reflection_x=true, abs_angle=true)),
+        mag=Some(2.0),
+        angle=Some(90.0),
+      ),
+    ),
+  ])
+  let top = @gdsii.GdsCell::new("TOP_CHIP", elements=[
+    @gdsii.Sref(
+      @gdsii.Sref::new(
+        "ODD_CELL!",
+        @gdsii.Point::new(1000, -2000),
+        strans=Some(@gdsii.Strans::new(reflection_x=true, abs_mag=true)),
+        mag=Some(1.25),
+        angle=Some(45.0),
+        properties=[@gdsii.Property::new(10, "INST0")],
+      ),
+    ),
+    @gdsii.Aref(
+      @gdsii.Aref::new(
+        "ODD_CELL!",
+        4,
+        3,
+        @gdsii.Point::new(0, 0),
+        @gdsii.Point::new(4000, 0),
+        @gdsii.Point::new(0, 3000),
+        strans=Some(@gdsii.Strans::default()),
+        mag=Some(1.0),
+        angle=Some(0.0),
+      ),
+    ),
+  ])
+  let lib = @gdsii.GdsLibrary::new(
+    "LIB_RT",
+    version=600,
+    user_unit_per_dbu=0.001,
+    meters_per_dbu=1.0e-9,
+    reflibs=["REF_A"],
+    fonts=["F0"],
+    attrtable=Some("ATTR"),
+    generations=Some(5),
+    cells=[leaf, top],
+  )
+  let bytes1 = @gdsii.encode_library(lib)
+  let dec1 = @gdsii.decode_bytes(bytes1)
+  assert_eq(dec1.name, lib.name)
+  assert_eq(dec1.version, lib.version)
+  assert_eq(dec1.reflibs, lib.reflibs)
+  assert_eq(dec1.fonts, lib.fonts)
+  assert_eq(dec1.attrtable, lib.attrtable)
+  assert_eq(dec1.generations, lib.generations)
+  assert_eq(dec1.cells, lib.cells)
+  let bytes2 = @gdsii.encode_library(dec1)
+  assert_eq(bytes1, bytes2)
+}
+
+///|
+test "roundtrip splits large >8191 vertex polygon across multiple XY records" {
+  let pts : Array[@gdsii.Point] = Array(capacity=9001)
+  for i = 0; i < 9000; i = i + 1 {
+    pts.push(@gdsii.Point::new(i, i % 100))
+  }
+  pts.push(@gdsii.Point::new(0, 0))
+  let cell = @gdsii.GdsCell::new("BIG", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::new(1, 0, pts)),
+  ])
+  let lib = @gdsii.GdsLibrary::new("BIGLIB", cells=[cell])
+  let raw = @gdsii.encode_library(lib)
+  let decoded = @gdsii.decode_bytes(raw)
+  assert_true(
+    decoded.cells[0].elements[0] is @gdsii.Boundary(b) &&
+    b.points.length() == 9001 &&
+    b.points[8500] == @gdsii.Point::new(8500, 0),
+  )
+}
+
+///|
+test "encode rejects invalid units, non-positive magnification, non-finite angle, and empty geometry" {
+  let bad_u1 = @gdsii.GdsLibrary::new("L", user_unit_per_dbu=0.0)
+  let r1 : Result[Bytes, @gdsii.GdsError] = Ok(@gdsii.encode_library(bad_u1)) catch {
+    e => Err(e)
+  }
+  assert_true(r1 is Err(@gdsii.InvalidFloat(_)))
+  let bad_u2 = @gdsii.GdsLibrary::new("L", meters_per_dbu=1.0 / 0.0)
+  let r2 : Result[Bytes, @gdsii.GdsError] = Ok(@gdsii.encode_library(bad_u2)) catch {
+    e => Err(e)
+  }
+  assert_true(r2 is Err(@gdsii.InvalidFloat(_)))
+  let bad_mag = @gdsii.GdsLibrary::new("L", cells=[
+    @gdsii.GdsCell::new("C", elements=[
+      @gdsii.Sref(
+        @gdsii.Sref::new("X", @gdsii.Point::new(0, 0), mag=Some(-1.0)),
+      ),
+    ]),
+  ])
+  let r3 : Result[Bytes, @gdsii.GdsError] = Ok(@gdsii.encode_library(bad_mag)) catch {
+    e => Err(e)
+  }
+  assert_true(r3 is Err(@gdsii.InvalidFloat(_)))
+  let bad_ang = @gdsii.GdsLibrary::new("L", cells=[
+    @gdsii.GdsCell::new("C", elements=[
+      @gdsii.Sref(
+        @gdsii.Sref::new("X", @gdsii.Point::new(0, 0), angle=Some(0.0 / 0.0)),
+      ),
+    ]),
+  ])
+  let r4 : Result[Bytes, @gdsii.GdsError] = Ok(@gdsii.encode_library(bad_ang)) catch {
+    e => Err(e)
+  }
+  assert_true(r4 is Err(@gdsii.InvalidFloat(_)))
+  let bad_empty = @gdsii.GdsLibrary::new("L", cells=[
+    @gdsii.GdsCell::new("C", elements=[
+      @gdsii.Boundary(@gdsii.Boundary::new(1, 0, [])),
+    ]),
+  ])
+  let r5 : Result[Bytes, @gdsii.GdsError] = Ok(@gdsii.encode_library(bad_empty)) catch {
+    e => Err(e)
+  }
+  assert_true(r5 is Err(@gdsii.InvalidGeometry(_)))
+}

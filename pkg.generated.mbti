@@ -1,0 +1,356 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "ZSY2221/gdsii"
+
+import {
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn decode_real4(BytesView) -> Double raise GdsError
+
+pub fn decode_real8(BytesView) -> Double raise GdsError
+
+pub fn decode_real8_u64(UInt64) -> Double
+
+pub fn encode_real8(Double) -> Bytes raise GdsError
+
+pub fn encode_real8_u64(Double) -> UInt64 raise GdsError
+
+pub fn encode_record(@buffer.Buffer, RecordType, RecordPayload) -> Unit raise GdsError
+
+pub fn scan_chunks(Array[Bytes], (Int32, Record) -> Unit) -> Int32 raise GdsError
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror GdsError {
+  TruncatedHeader(Int32)
+  InvalidRecordLength(Int32)
+  TruncatedPayload(Int32, Int32)
+  InvalidDataType(Int32)
+  UnexpectedRecord(String)
+  MissingRequiredRecord(String)
+  InvalidPayloadLength(String)
+  InvalidFloat(String)
+  Real8Overflow(Double)
+  InvalidAscii(String)
+  CyclicReference(Array[String])
+  DanglingReference(String, String)
+  InvalidGeometry(String)
+}
+pub fn GdsError::to_string(Self) -> String
+pub impl Show for GdsError
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub struct Aref {
+  sname : String
+  strans : Strans?
+  mag : Double?
+  angle : Double?
+  cols : Int32
+  rows : Int32
+  origin : Point
+  col_end : Point
+  row_end : Point
+  elflags : Int32?
+  plex : Int32?
+  properties : Array[Property]
+}
+pub fn Aref::new(String, Int32, Int32, Point, Point, Point, strans? : Strans?, mag? : Double?, angle? : Double?, elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct BBox {
+  min_x : Double
+  min_y : Double
+  max_x : Double
+  max_y : Double
+}
+pub fn BBox::area(Self) -> Double
+pub fn BBox::contains(Self, PointF) -> Bool
+pub fn BBox::from_points(Array[PointF]) -> Self?
+pub fn BBox::height(Self) -> Double
+pub fn BBox::new(Double, Double, Double, Double) -> Self
+pub fn BBox::union(Self, Self) -> Self
+pub fn BBox::width(Self) -> Double
+
+#derive(Eq, @debug.Debug)
+pub struct Boundary {
+  layer : Int32
+  datatype : Int32
+  points : Array[Point]
+  elflags : Int32?
+  plex : Int32?
+  properties : Array[Property]
+}
+pub fn Boundary::new(Int32, Int32, Array[Point], elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+pub fn Boundary::rect(Int32, Int32, Int32, Int32, Int32, Int32) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Box {
+  layer : Int32
+  boxtype : Int32
+  points : Array[Point]
+  elflags : Int32?
+  plex : Int32?
+  properties : Array[Property]
+}
+pub fn Box::new(Int32, Int32, Array[Point], elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DataType {
+  NoData
+  BitArray
+  Int2
+  Int4
+  Real4
+  Real8
+  AsciiString
+  Unknown(Int32)
+}
+pub fn DataType::from_code(Int32) -> Self
+pub fn DataType::to_code(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub struct GdsCell {
+  name : String
+  creation_time : Timestamp
+  mod_time : Timestamp
+  elements : Array[GdsElement]
+}
+pub fn GdsCell::new(String, elements? : Array[GdsElement], creation_time? : Timestamp, mod_time? : Timestamp) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum GdsElement {
+  Boundary(Boundary)
+  Path(Path)
+  Sref(Sref)
+  Aref(Aref)
+  Text(Text)
+  Box(Box)
+  Node(Node)
+}
+
+#derive(Eq, @debug.Debug)
+pub struct GdsLibrary {
+  version : Int32
+  name : String
+  mod_time : Timestamp
+  access_time : Timestamp
+  user_unit_per_dbu : Double
+  meters_per_dbu : Double
+  reflibs : Array[String]
+  fonts : Array[String]
+  attrtable : String?
+  generations : Int32?
+  cells : Array[GdsCell]
+}
+pub fn GdsLibrary::new(String, version? : Int32, user_unit_per_dbu? : Double, meters_per_dbu? : Double, mod_time? : Timestamp, access_time? : Timestamp, reflibs? : Array[String], fonts? : Array[String], attrtable? : String?, generations? : Int32?, cells? : Array[GdsCell]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Node {
+  layer : Int32
+  nodetype : Int32
+  points : Array[Point]
+  elflags : Int32?
+  plex : Int32?
+  properties : Array[Property]
+}
+pub fn Node::new(Int32, Int32, Array[Point], elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Path {
+  layer : Int32
+  datatype : Int32
+  path_type : Int32
+  width : Int32
+  bgn_extn : Int32?
+  end_extn : Int32?
+  points : Array[Point]
+  elflags : Int32?
+  plex : Int32?
+  properties : Array[Property]
+}
+pub fn Path::new(Int32, Int32, Array[Point], width? : Int32, path_type? : Int32, bgn_extn? : Int32?, end_extn? : Int32?, elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Point {
+  x : Int32
+  y : Int32
+}
+pub fn Point::new(Int32, Int32) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct PointF {
+  x : Double
+  y : Double
+}
+pub fn PointF::new(Double, Double) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Property {
+  attr : Int32
+  value : String
+}
+pub fn Property::new(Int32, String) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Record {
+  record_type : RecordType
+  data_type : DataType
+  payload : RecordPayload
+  byte_offset : Int32
+  raw_length : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum RecordPayload {
+  Empty
+  BitArray(Int32)
+  Int2s(Array[Int32])
+  Int4s(Array[Int32])
+  Real8s(Array[Double])
+  Ascii(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum RecordType {
+  Header
+  BgnLib
+  LibName
+  Units
+  EndLib
+  BgnStr
+  StrName
+  EndStr
+  Boundary
+  Path
+  Sref
+  Aref
+  Text
+  Layer
+  Datatype
+  Width
+  Xy
+  EndEl
+  Sname
+  ColRow
+  TextNode
+  Node
+  TextType
+  Presentation
+  Spacing
+  AsciiStringRec
+  Strans
+  Mag
+  Angle
+  UInteger
+  UString
+  RefLibs
+  Fonts
+  PathType
+  Generations
+  AttrTable
+  StypTable
+  StrType
+  ElFlags
+  ElKey
+  LinkType
+  LinkKeys
+  NodeType
+  PropAttr
+  PropValue
+  Box
+  BoxType
+  Plex
+  BgnExtn
+  EndExtn
+  TapeNum
+  TapeCode
+  StrClass
+  Reserved
+  Format
+  Mask
+  EndMasks
+  LibDirSize
+  SrfName
+  LibSecur
+  Unknown(Int32)
+}
+pub fn RecordType::from_code(Int32) -> Self
+pub fn RecordType::to_code(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub struct Sref {
+  sname : String
+  strans : Strans?
+  mag : Double?
+  angle : Double?
+  origin : Point
+  elflags : Int32?
+  plex : Int32?
+  properties : Array[Property]
+}
+pub fn Sref::new(String, Point, strans? : Strans?, mag? : Double?, angle? : Double?, elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Strans {
+  reflection_x : Bool
+  abs_mag : Bool
+  abs_angle : Bool
+}
+pub fn Strans::default() -> Self
+pub fn Strans::from_bits(Int32) -> Self
+pub fn Strans::new(reflection_x? : Bool, abs_mag? : Bool, abs_angle? : Bool) -> Self
+pub fn Strans::to_bits(Self) -> Int32
+
+pub struct StreamScanner {
+  // private fields
+}
+pub fn StreamScanner::feed(Self, BytesView) -> Unit
+pub fn StreamScanner::finish(Self) -> Unit raise GdsError
+pub fn StreamScanner::new() -> Self
+pub fn StreamScanner::next_record(Self) -> Record? raise GdsError
+
+#derive(Eq, @debug.Debug)
+pub struct Text {
+  layer : Int32
+  texttype : Int32
+  presentation : TextPresentation?
+  path_type : Int32?
+  width : Int32?
+  strans : Strans?
+  mag : Double?
+  angle : Double?
+  origin : Point
+  text : String
+  elflags : Int32?
+  plex : Int32?
+  properties : Array[Property]
+}
+pub fn Text::new(Int32, Int32, Point, String, presentation? : TextPresentation?, path_type? : Int32?, width? : Int32?, strans? : Strans?, mag? : Double?, angle? : Double?, elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct TextPresentation {
+  font : Int32
+  vertical : Int32
+  horizontal : Int32
+}
+pub fn TextPresentation::from_bits(Int32) -> Self
+pub fn TextPresentation::to_bits(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub struct Timestamp {
+  year : Int32
+  month : Int32
+  day : Int32
+  hour : Int32
+  minute : Int32
+  second : Int32
+}
+pub fn Timestamp::default() -> Self
+pub fn Timestamp::new(Int32, Int32, Int32, Int32, Int32, Int32) -> Self
+
+// Type aliases
+
+// Traits

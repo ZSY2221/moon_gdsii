@@ -1,0 +1,9 @@
+tools/
+web/
+examples/
+deliverables/
+docs/
+.github/
+.gitignore
+.moonignore
+AGENTS.md

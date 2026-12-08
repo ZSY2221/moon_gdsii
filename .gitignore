@@ -1,0 +1,14 @@
+.DS_Store
+_build/
+target/
+target
+.mooncakes/
+.moonagent/
+tools/**/venv/
+tools/**/__pycache__/
+node_modules/
+deliverables/
+*.pyc
+*.log
+.moon_coverage*
+uncovered.log

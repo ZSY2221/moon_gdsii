@@ -9,6 +9,10 @@ import {
 // Values
 pub fn analyze_density(GdsLibrary, String, tile_cols? : Int32, tile_rows? : Int32) -> DensityReport raise GdsError
 
+pub fn audit_bytes(Bytes, grid_dbu? : Int32) -> AuditReport
+
+pub fn audit_library(GdsLibrary, grid_dbu? : Int32) -> AuditReport
+
 pub fn build_cell_dag(GdsLibrary) -> CellDag
 
 pub fn clip_flattened_to_library(FlattenedCell, Double, Double, lib_name? : String, clip_bbox? : BBox?) -> GdsLibrary
@@ -92,6 +96,25 @@ pub struct Aref {
   properties : Array[Property]
 }
 pub fn Aref::new(String, Int32, Int32, Point, Point, Point, strans? : Strans?, mag? : Double?, angle? : Double?, elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct AuditIssue {
+  severity : Severity
+  code : String
+  record_index : Int32
+  byte_offset : Int32
+  cell_name : String
+  message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub struct AuditReport {
+  issues : Array[AuditIssue]
+  error_count : Int32
+  warning_count : Int32
+  record_count : Int32
+  cell_count : Int32
+}
 
 #derive(Eq, @debug.Debug)
 pub struct BBox {
@@ -381,6 +404,12 @@ pub(all) enum RecordType {
 }
 pub fn RecordType::from_code(Int32) -> Self
 pub fn RecordType::to_code(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Severity {
+  Error
+  Warning
+}
 
 #derive(Eq, @debug.Debug)
 pub struct Sref {

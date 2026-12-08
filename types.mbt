@@ -228,6 +228,15 @@ pub fn Strans::new(
 ///|
 /// Decodes a 16-bit big-endian GDSII `STRANS` bitmask (`0x8000` X-mirror,
 /// `0x0004` absolute magnification, `0x0002` absolute angle).
+///
+/// ```mbt check
+/// test {
+///   let st = @gdsii.Strans::from_bits(0x8002)
+///   inspect(st.reflection_x, content="true")
+///   inspect(st.abs_angle, content="true")
+///   inspect(st.to_bits(), content="32770")
+/// }
+/// ```
 pub fn Strans::from_bits(bits : Int32) -> Strans {
   {
     reflection_x: (bits & 0x8000) != 0,
@@ -320,6 +329,14 @@ pub fn Boundary::new(
 
 ///|
 /// Constructs an axis-aligned closed 5-vertex rectangle `Boundary`.
+///
+/// ```mbt check
+/// test {
+///   let rect = @gdsii.Boundary::rect(7, 0, 0, 0, 100, 50)
+///   inspect(rect.points.length(), content="5")
+///   inspect(rect.points[0] == rect.points[4], content="true")
+/// }
+/// ```
 pub fn Boundary::rect(
   layer : Int32,
   datatype : Int32,

@@ -182,6 +182,14 @@ pub fn build_cell_dag(lib : GdsLibrary) -> CellDag {
 
 ///|
 /// Returns the names of cells that are never referenced by any `SREF` or `AREF`.
+///
+/// ```mbt check
+/// test {
+///   let tops = @gdsii.top_cells(@gdsii.sample_sram_4x4())
+///   inspect(tops.length(), content="1")
+///   inspect(tops[0], content="SRAM_4X4_TOP")
+/// }
+/// ```
 pub fn top_cells(lib : GdsLibrary) -> Array[String] {
   build_cell_dag(lib).top_cells
 }
@@ -196,6 +204,19 @@ pub fn find_cycles(lib : GdsLibrary) -> Array[Array[String]] {
 /// Converts a GDSII `PATH` centerline into a closed polygon contour (`PointF` array
 /// with `first == last`), supporting `PATHTYPE` `0` (flush), `1` (round caps),
 /// `2` (half-width extension), and `4` (custom `bgn_extn`/`end_extn`).
+///
+/// ```mbt check
+/// test {
+///   let p = @gdsii.Path::new(
+///     7,
+///     0,
+///     [@gdsii.Point::new(0, 0), @gdsii.Point::new(100, 0)],
+///     width=20,
+///   )
+///   let poly = @gdsii.path_to_polygon(p)
+///   inspect(@gdsii.polygon_area(poly), content="2000")
+/// }
+/// ```
 pub fn path_to_polygon(
   path : Path,
   round_segments~ : Int32 = 16,
@@ -756,6 +777,14 @@ pub struct DensityReport {
 /// Computes per-layer polygon areas, chip bounding box, overall pattern density,
 /// and a `tile_cols * tile_rows` CMP local tile density grid via exact
 /// Sutherland-Hodgman polygon clipping.
+///
+/// ```mbt check
+/// test {
+///   let rep = @gdsii.analyze_density(@gdsii.sample_cmos_nand2(), "NAND2_X1")
+///   inspect(rep.layers.length(), content="9")
+///   inspect(rep.tiles.length(), content="16")
+/// }
+/// ```
 pub fn analyze_density(
   lib : GdsLibrary,
   cell_name : String,

@@ -387,3 +387,173 @@ test "stream scanner rejects malformed headers, truncated streams, and bad ascii
   }
   assert_true(r_ascii is Err(@gdsii.InvalidAscii(_)))
 }
+
+///|
+test "record decode handles negative INT2 and embedded NUL in ASCII" {
+  let b = @buffer.Buffer()
+  @gdsii.encode_record(b, Layer, Int2s([-42]))
+  let raw_ascii = b"\x00\x0A\x02\x06AB\x00CD\x00"
+  let recs : Array[@gdsii.Record] = []
+  let _ = @gdsii.scan_chunks([b.to_bytes(), raw_ascii], fn(_i, r) {
+    recs.push(r)
+  })
+  assert_eq(recs[0].payload, @gdsii.Int2s([-42]))
+  assert_eq(recs[1].payload, @gdsii.Ascii("AB"))
+}
+
+///|
+test "record decode rejects invalid payload alignment for NoData and BitArray" {
+  let bad_nodata = b"\x00\x06\x04\x00\x00\x00"
+  let r1 : Result[Int32, @gdsii.GdsError] = Ok(
+    @gdsii.scan_chunks([bad_nodata], fn(_i, _r) {  }),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r1 is Err(@gdsii.InvalidPayloadLength(_)))
+  let bad_bitarr = b"\x00\x04\x1A\x01"
+  let r2 : Result[Int32, @gdsii.GdsError] = Ok(
+    @gdsii.scan_chunks([bad_bitarr], fn(_i, _r) {  }),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r2 is Err(@gdsii.InvalidPayloadLength(_)))
+}
+
+///|
+test "record decode rejects invalid payload alignment for Int4, Real4, Real8 and odd INT2 length" {
+  let r_odd_int2 : Result[Int32, @gdsii.GdsError] = Ok(
+    @gdsii.scan_chunks([b"\x00\x05\x00\x02\x00"], fn(_i, _r) {  }),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r_odd_int2 is Err(@gdsii.InvalidRecordLength(5)))
+  let bads = [
+    b"\x00\x06\x10\x03\x00\x01", b"\x00\x06\x03\x04\x41\x10", b"\x00\x08\x03\x05\x41\x10\x00\x00",
+  ]
+  for bad in bads {
+    let r : Result[Int32, @gdsii.GdsError] = Ok(
+      @gdsii.scan_chunks([bad], fn(_i, _r) {  }),
+    ) catch {
+      e => Err(e)
+    }
+    assert_true(r is Err(@gdsii.InvalidPayloadLength(_)))
+  }
+}
+
+///|
+test "record decode supports legacy REAL4 records in stream" {
+  let r4_units = b"\x00\x0C\x03\x04\x41\x10\x00\x00\xC0\x80\x00\x00"
+  let recs : Array[@gdsii.Record] = []
+  let cnt = @gdsii.scan_chunks([r4_units], fn(_i, r) { recs.push(r) })
+  assert_eq(cnt, 1)
+  assert_eq(recs[0].data_type, @gdsii.Real4)
+  assert_eq(recs[0].payload, @gdsii.Real8s([1.0, -0.5]))
+}
+
+///|
+test "encode_record rejects oversized >65535 byte record" {
+  let big : Array[Int32] = Array(capacity=16500)
+  for i = 0; i < 16500; i = i + 1 {
+    big.push(i)
+  }
+  let buf = @buffer.Buffer()
+  let r : Result[Unit, @gdsii.GdsError] = Ok(
+    @gdsii.encode_record(buf, Xy, Int4s(big)),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r is Err(@gdsii.InvalidRecordLength(_)))
+}
+
+///|
+test "stream scanner handles empty chunks, post-ENDLIB garbage, and invalid finish" {
+  let s = @gdsii.StreamScanner::new()
+  s.feed(b""[:])
+  assert_eq(s.next_record(), None)
+  s.feed(b"\x00\x04\x04\x00"[:])
+  assert_true(s.next_record() is Some(_))
+  s.feed(b"\x00\x01"[:])
+  let r_garb : Result[Unit, @gdsii.GdsError] = Ok(s.finish()) catch {
+    e => Err(e)
+  }
+  assert_true(r_garb is Err(@gdsii.TruncatedPayload(_, _)))
+  let s2 = @gdsii.StreamScanner::new()
+  s2.feed(b"\x00\x05\x00\x02"[:])
+  let r_len : Result[@gdsii.Record?, @gdsii.GdsError] = Ok(s2.next_record()) catch {
+    e => Err(e)
+  }
+  assert_true(r_len is Err(@gdsii.InvalidRecordLength(5)))
+  let s3 = @gdsii.StreamScanner::new()
+  s3.feed(b"\x00\x05\x00\x02"[:])
+  let r_fin : Result[Unit, @gdsii.GdsError] = Ok(s3.finish()) catch {
+    e => Err(e)
+  }
+  assert_true(r_fin is Err(@gdsii.InvalidRecordLength(5)))
+}
+
+///|
+test "real8 decode handles high positive exponent and tiny negative bit pattern" {
+  let huge = @gdsii.decode_real8_u64(0x7F10_0000_0000_0000UL)
+  assert_true(huge > 1.0e70 && huge.is_finite())
+  assert_eq(@gdsii.decode_real8_u64(0x8000_0000_0000_0001UL) < 0.0, true)
+  // Exp_ibm = 127 with large mantissa (0x7FFF...) fits in IEEE normal
+  let huge2 = @gdsii.decode_real8_u64(0x7FFF_0000_0000_0000UL)
+  assert_true(huge2 > 1.0e74 && huge2.is_finite())
+}
+
+///|
+test "real8 subnormal rounding carry and negative zero byte representation" {
+  let neg_z_bytes = @gdsii.encode_real8(-0.0)
+  assert_eq(neg_z_bytes, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+  // Tiny subnormal below 2^-312 underflows to 0
+  assert_eq(@gdsii.encode_real8_u64(1.0e-120), 0UL)
+  assert_eq(@gdsii.decode_real8_u64(0x4110_0000_0000_0000UL), 1.0)
+}
+
+///|
+test "real8 roundtrip exact binary fractions 0.0625, 0.03125, 1/256" {
+  for v in [0.0625, 0.03125, 1.0 / 256.0, -0.0625, 1024.0, -4096.0] {
+    let rt = @gdsii.decode_real8_u64(@gdsii.encode_real8_u64(v))
+    assert_eq(rt, v)
+  }
+}
+
+///|
+test "real8 roundtrip typical lithography and IC grid scales" {
+  for v in [0.005, 0.002, 0.0005, 1.0e-4, 2.5e-9, 5.0e-9, 1.0e-10] {
+    let rt = @gdsii.decode_real8(@gdsii.encode_real8(v)[:])
+    assert_true((rt - v).abs() / v < 1.0e-15)
+  }
+}
+
+///|
+test "real8 roundtrip angles 0, 15, 22.5, 30, 45, 60, 90, 135, 180, 270, 315" {
+  for
+    ang in [0.0, 15.0, 22.5, 30.0, 45.0, 60.0, 90.0, 135.0, 180.0, 270.0, 315.0] {
+    let rt = @gdsii.decode_real8(@gdsii.encode_real8(ang)[:])
+    assert_true((rt - ang).abs() < 1.0e-13)
+  }
+}
+
+///|
+test "stream scanner tracks byte offsets accurately across mixed records" {
+  let b = @buffer.Buffer()
+  @gdsii.encode_record(b, Header, Int2s([600]))
+  @gdsii.encode_record(b, LibName, Ascii("AB"))
+  @gdsii.encode_record(b, EndLib, Empty)
+  let offs : Array[Int32] = []
+  let _ = @gdsii.scan_chunks([b.to_bytes()], fn(_i, r) {
+    offs.push(r.byte_offset)
+  })
+  assert_eq(offs, [0, 6, 12])
+}
+
+///|
+test "bbox empty points returns None and union preserves bounds" {
+  assert_eq(@gdsii.BBox::from_points([]), None)
+  let a = @gdsii.BBox::new(0.0, 0.0, 10.0, 10.0)
+  let b = @gdsii.BBox::new(-5.0, 2.0, 5.0, 20.0)
+  let u = a.union(b)
+  assert_eq(u, @gdsii.BBox::new(-5.0, 0.0, 10.0, 20.0))
+  assert_eq(@gdsii.BBox::new(5.0, 5.0, 2.0, 5.0).area(), 0.0)
+}

@@ -7,6 +7,12 @@ import {
 }
 
 // Values
+pub fn analyze_density(GdsLibrary, String, tile_cols? : Int32, tile_rows? : Int32) -> DensityReport raise GdsError
+
+pub fn build_cell_dag(GdsLibrary) -> CellDag
+
+pub fn clip_flattened_to_library(FlattenedCell, Double, Double, lib_name? : String, clip_bbox? : BBox?) -> GdsLibrary
+
 pub fn decode_bytes(Bytes) -> GdsLibrary raise GdsError
 
 pub fn decode_chunks(Array[Bytes]) -> GdsLibrary raise GdsError
@@ -25,9 +31,29 @@ pub fn encode_real8_u64(Double) -> UInt64 raise GdsError
 
 pub fn encode_record(@buffer.Buffer, RecordType, RecordPayload) -> Unit raise GdsError
 
+pub fn filter_library_layers(GdsLibrary, Array[(Int32, Int32)]) -> GdsLibrary
+
+pub fn find_cycles(GdsLibrary) -> Array[Array[String]]
+
+pub fn flatten_cell(GdsLibrary, String, options? : FlattenOptions) -> FlattenedCell raise GdsError
+
+pub fn path_to_polygon(Path, round_segments? : Int32) -> Array[PointF]
+
+pub fn polygon_area(Array[PointF]) -> Double
+
+pub fn polygon_bbox(Array[PointF]) -> BBox?
+
+pub fn sample_audit_defects() -> Bytes raise GdsError
+
+pub fn sample_cmos_nand2() -> GdsLibrary
+
+pub fn sample_sram_4x4() -> GdsLibrary
+
 pub fn scan_chunks(Array[Bytes], (Int32, Record) -> Unit) -> Int32 raise GdsError
 
 pub fn scan_stream_stats(Array[Bytes]) -> StreamStats raise GdsError
+
+pub fn top_cells(GdsLibrary) -> Array[String]
 
 // Errors
 #derive(Eq, @debug.Debug)
@@ -106,6 +132,15 @@ pub struct Box {
 pub fn Box::new(Int32, Int32, Array[Point], elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
 
 #derive(Eq, @debug.Debug)
+pub struct CellDag {
+  cells : Array[String]
+  top_cells : Array[String]
+  edges : Array[(String, String)]
+  dangling_refs : Array[(String, String)]
+  cycles : Array[Array[String]]
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum DataType {
   NoData
   BitArray
@@ -118,6 +153,54 @@ pub(all) enum DataType {
 }
 pub fn DataType::from_code(Int32) -> Self
 pub fn DataType::to_code(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub struct DensityReport {
+  cell_name : String
+  chip_bbox : BBox?
+  chip_area_um2 : Double
+  layers : Array[LayerDensityStat]
+  max_tile_density : Double
+  min_tile_density : Double
+  tiles : Array[TileDensity]
+}
+
+#derive(Eq, @debug.Debug)
+pub struct FlatPolygon {
+  layer : Int32
+  datatype : Int32
+  points : Array[PointF]
+  source_cell : String
+}
+
+#derive(Eq, @debug.Debug)
+pub struct FlatText {
+  layer : Int32
+  texttype : Int32
+  position : PointF
+  text : String
+  angle : Double
+  mag : Double
+}
+
+#derive(Eq, @debug.Debug)
+pub struct FlattenOptions {
+  max_depth : Int32
+  layer_filter : Array[(Int32, Int32)]?
+  include_paths_as_polygons : Bool
+  round_segments : Int32
+  allow_dangling : Bool
+}
+pub fn FlattenOptions::default() -> Self
+pub fn FlattenOptions::new(max_depth? : Int32, layer_filter? : Array[(Int32, Int32)]?, include_paths_as_polygons? : Bool, round_segments? : Int32, allow_dangling? : Bool) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct FlattenedCell {
+  name : String
+  polygons : Array[FlatPolygon]
+  texts : Array[FlatText]
+  bbox : BBox?
+}
 
 #derive(Eq, @debug.Debug)
 pub struct GdsCell {
@@ -154,6 +237,17 @@ pub struct GdsLibrary {
   cells : Array[GdsCell]
 }
 pub fn GdsLibrary::new(String, version? : Int32, user_unit_per_dbu? : Double, meters_per_dbu? : Double, mod_time? : Timestamp, access_time? : Timestamp, reflibs? : Array[String], fonts? : Array[String], attrtable? : String?, generations? : Int32?, cells? : Array[GdsCell]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct LayerDensityStat {
+  layer : Int32
+  datatype : Int32
+  polygon_count : Int32
+  area_dbu2 : Double
+  area_um2 : Double
+  density_ratio : Double
+  bbox : BBox?
+}
 
 #derive(Eq, @debug.Debug)
 pub struct Node {
@@ -362,6 +456,14 @@ pub fn TextPresentation::from_bits(Int32) -> Self
 pub fn TextPresentation::to_bits(Self) -> Int32
 
 #derive(Eq, @debug.Debug)
+pub struct TileDensity {
+  col : Int32
+  row : Int32
+  bbox : BBox
+  density_ratio : Double
+}
+
+#derive(Eq, @debug.Debug)
 pub struct Timestamp {
   year : Int32
   month : Int32
@@ -372,6 +474,20 @@ pub struct Timestamp {
 }
 pub fn Timestamp::default() -> Self
 pub fn Timestamp::new(Int32, Int32, Int32, Int32, Int32, Int32) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Transform2D {
+  a : Double
+  b : Double
+  tx : Double
+  c : Double
+  d : Double
+  ty : Double
+}
+pub fn Transform2D::apply(Self, PointF) -> PointF
+pub fn Transform2D::compose(Self, Self) -> Self
+pub fn Transform2D::from_gds(Strans?, Double?, Double?, PointF) -> Self
+pub fn Transform2D::identity() -> Self
 
 // Type aliases
 

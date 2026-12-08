@@ -1,0 +1,315 @@
+///|
+fn approx(a : Double, b : Double, tol~ : Double = 1.0e-6) -> Bool {
+  (a - b).abs() <= tol
+}
+
+///|
+test "Transform2D canonical order: reflect X -> scale -> rotate -> translate" {
+  let t = @gdsii.Transform2D::from_gds(
+    Some(@gdsii.Strans::new(reflection_x=true)),
+    Some(2.0),
+    Some(90.0),
+    @gdsii.PointF::new(100.0, 200.0),
+  )
+  // (10, 5): reflectX -> (10, -5) -> scale 2 -> (20, -10) -> rot90 -> (10, 20) -> + (100,200) -> (110, 220)
+  let p = t.apply(@gdsii.PointF::new(10.0, 5.0))
+  assert_true(approx(p.x, 110.0))
+  assert_true(approx(p.y, 220.0))
+  let id = @gdsii.Transform2D::identity()
+  let comp = t.compose(id)
+  assert_true(approx(comp.apply(@gdsii.PointF::new(10.0, 5.0)).x, 110.0))
+}
+
+///|
+test "CellDag detects top cells, dangling refs, and cyclic reference chains" {
+  let a = @gdsii.GdsCell::new("A", elements=[
+    @gdsii.Sref(@gdsii.Sref::new("B", @gdsii.Point::new(0, 0))),
+    @gdsii.Sref(@gdsii.Sref::new("GHOST", @gdsii.Point::new(0, 0))),
+  ])
+  let b = @gdsii.GdsCell::new("B", elements=[
+    @gdsii.Sref(@gdsii.Sref::new("C", @gdsii.Point::new(0, 0))),
+  ])
+  let c = @gdsii.GdsCell::new("C", elements=[
+    @gdsii.Sref(@gdsii.Sref::new("A", @gdsii.Point::new(0, 0))),
+  ])
+  let top = @gdsii.GdsCell::new("TOP", elements=[
+    @gdsii.Aref(
+      @gdsii.Aref::new(
+        "LEAF",
+        2,
+        2,
+        @gdsii.Point::new(0, 0),
+        @gdsii.Point::new(200, 0),
+        @gdsii.Point::new(0, 200),
+      ),
+    ),
+  ])
+  let leaf = @gdsii.GdsCell::new("LEAF", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::rect(1, 0, 0, 0, 50, 50)),
+  ])
+  let lib = @gdsii.GdsLibrary::new("DAG_LIB", cells=[a, b, c, top, leaf])
+  let dag = @gdsii.build_cell_dag(lib)
+  assert_eq(dag.top_cells, ["TOP"])
+  assert_eq(@gdsii.top_cells(lib), ["TOP"])
+  assert_eq(dag.dangling_refs, [("A", "GHOST")])
+  assert_eq(dag.cycles.length(), 1)
+  assert_eq(@gdsii.find_cycles(lib).length(), 1)
+  let r_cyc : Result[@gdsii.FlattenedCell, @gdsii.GdsError] = Ok(
+    @gdsii.flatten_cell(lib, "A"),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r_cyc is Err(@gdsii.CyclicReference(_)))
+  let r_miss : Result[@gdsii.FlattenedCell, @gdsii.GdsError] = Ok(
+    @gdsii.flatten_cell(lib, "NONEXISTENT"),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r_miss is Err(@gdsii.DanglingReference(_, _)))
+}
+
+///|
+test "path_to_polygon covers pathtype 0, 1, 2, 4 and bends" {
+  let pts = [@gdsii.Point::new(0, 0), @gdsii.Point::new(100, 0)]
+  // Type 0: flush -> 100 x 20 = 2000
+  let p0 = @gdsii.path_to_polygon(
+    @gdsii.Path::new(1, 0, pts, width=20, path_type=0),
+  )
+  assert_true(approx(@gdsii.polygon_area(p0), 2000.0))
+  // Type 2: half-width extended -> 120 x 20 = 2400
+  let p2 = @gdsii.path_to_polygon(
+    @gdsii.Path::new(1, 0, pts, width=20, path_type=2),
+  )
+  assert_true(approx(@gdsii.polygon_area(p2), 2400.0))
+  // Type 4: custom bgn_extn=5, end_extn=15 -> 120 x 20 = 2400
+  let p4 = @gdsii.path_to_polygon(
+    @gdsii.Path::new(
+      1,
+      0,
+      pts,
+      width=20,
+      path_type=4,
+      bgn_extn=Some(5),
+      end_extn=Some(15),
+    ),
+  )
+  assert_true(approx(@gdsii.polygon_area(p4), 2400.0))
+  // Type 1: round caps -> 100*20 + pi*10^2 ≈ 2314.159
+  let p1 = @gdsii.path_to_polygon(
+    @gdsii.Path::new(1, 0, pts, width=20, path_type=1),
+    round_segments=32,
+  )
+  assert_true(approx(@gdsii.polygon_area(p1), 2000.0 + 314.159, tol=5.0))
+  // 90 degree bend (L-shape): 100x20 + 100x20 - overlap 20x20?
+  // Segment (0,0)->(100,0)->(100,100) width=20, flush: center length 100 + 100 = 200, width 20 -> exact area = 4000!
+  let l_pts = [
+    @gdsii.Point::new(0, 0),
+    @gdsii.Point::new(100, 0),
+    @gdsii.Point::new(100, 100),
+  ]
+  let pl = @gdsii.path_to_polygon(
+    @gdsii.Path::new(1, 0, l_pts, width=20, path_type=0),
+  )
+  assert_true(approx(@gdsii.polygon_area(pl), 4000.0))
+  // Sharp 180-deg hairpin exercises bevel fallback without NaN/Inf
+  let hairpin = [
+    @gdsii.Point::new(0, 0),
+    @gdsii.Point::new(100, 0),
+    @gdsii.Point::new(0, 0),
+  ]
+  let ph = @gdsii.path_to_polygon(@gdsii.Path::new(1, 0, hairpin, width=20))
+  assert_true(ph.length() >= 4)
+  // Degenerate paths
+  assert_eq(@gdsii.path_to_polygon(@gdsii.Path::new(1, 0, pts, width=0)), [])
+  assert_eq(
+    @gdsii.path_to_polygon(
+      @gdsii.Path::new(
+        1,
+        0,
+        [@gdsii.Point::new(5, 5), @gdsii.Point::new(5, 5)],
+        width=20,
+      ),
+    ),
+    [],
+  )
+}
+
+///|
+test "flatten_cell expands AREF, BOX, layer filter, max_depth, and allow_dangling" {
+  let sub = @gdsii.GdsCell::new("SUB", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::rect(1, 0, 0, 0, 10, 10)),
+    @gdsii.Box(
+      @gdsii.Box::new(2, 0, [
+        @gdsii.Point::new(0, 0),
+        @gdsii.Point::new(5, 0),
+        @gdsii.Point::new(5, 5),
+        @gdsii.Point::new(0, 5),
+        @gdsii.Point::new(0, 0),
+      ]),
+    ),
+    @gdsii.Text(@gdsii.Text::new(1, 1, @gdsii.Point::new(5, 5), "PIN")),
+  ])
+  let top = @gdsii.GdsCell::new("TOP", elements=[
+    @gdsii.Aref(
+      @gdsii.Aref::new(
+        "SUB",
+        3,
+        2,
+        @gdsii.Point::new(100, 200),
+        @gdsii.Point::new(400, 200),
+        @gdsii.Point::new(100, 600),
+      ),
+    ),
+    @gdsii.Sref(@gdsii.Sref::new("MISSING", @gdsii.Point::new(0, 0))),
+  ])
+  let lib = @gdsii.GdsLibrary::new("AR_LIB", cells=[sub, top])
+  // Strict mode rejects missing SREF
+  let r_strict : Result[@gdsii.FlattenedCell, @gdsii.GdsError] = Ok(
+    @gdsii.flatten_cell(lib, "TOP"),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(r_strict is Err(@gdsii.DanglingReference("TOP", "MISSING")))
+  // allow_dangling succeeds and expands 3x2 = 6 instances (12 polys, 6 texts)
+  let flat = @gdsii.flatten_cell(
+    lib,
+    "TOP",
+    options=@gdsii.FlattenOptions::new(allow_dangling=true),
+  )
+  assert_eq(flat.polygons.length(), 12)
+  assert_eq(flat.texts.length(), 6)
+  let bb = flat.bbox.unwrap()
+  assert_true(approx(bb.min_x, 100.0))
+  assert_true(approx(bb.min_y, 200.0))
+  assert_true(approx(bb.max_x, 310.0))
+  assert_true(approx(bb.max_y, 410.0))
+  // Layer filter keeps only layer (1, 0)
+  let flat_l1 = @gdsii.flatten_cell(
+    lib,
+    "TOP",
+    options=@gdsii.FlattenOptions::new(
+      layer_filter=Some([(1, 0)]),
+      allow_dangling=true,
+    ),
+  )
+  assert_eq(flat_l1.polygons.length(), 6)
+  assert_eq(flat_l1.texts.length(), 0)
+  // max_depth = 0 ignores SREF/AREF children
+  let flat_d0 = @gdsii.flatten_cell(
+    lib,
+    "TOP",
+    options=@gdsii.FlattenOptions::new(max_depth=0, allow_dangling=true),
+  )
+  assert_eq(flat_d0.polygons.length(), 0)
+}
+
+///|
+test "analyze_density computes per-layer CMP area and exact clipped tiles" {
+  // Chip bbox 0..1000 x 0..1000 = 1_000_000 dbu^2 = 1.0 um^2 (with 1nm DBU)
+  // Layer 7 covers left half [0..500, 0..1000] = 50% total density.
+  // In a 2x2 tile grid: left tiles have 100% density, right tiles have 0% density!
+  let cell = @gdsii.GdsCell::new("CMP_TEST", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::rect(1, 0, 0, 0, 1000, 1000)),
+    @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 500, 1000)),
+  ])
+  let lib = @gdsii.GdsLibrary::new("CMP", cells=[cell])
+  let rep = @gdsii.analyze_density(lib, "CMP_TEST", tile_cols=2, tile_rows=2)
+  assert_true(approx(rep.chip_area_um2, 1.0))
+  assert_eq(rep.layers.length(), 2)
+  assert_eq(rep.layers[0].layer, 1)
+  assert_true(approx(rep.layers[0].density_ratio, 1.0))
+  assert_eq(rep.layers[1].layer, 7)
+  assert_true(approx(rep.layers[1].density_ratio, 0.5))
+  assert_eq(rep.tiles.length(), 4)
+  // Note both layers overlap in left tiles -> sum > 1.0 unless filtered; filter to metal7 first!
+  let metal_only = @gdsii.filter_library_layers(lib, [(7, 0)])
+  let rep7 = @gdsii.analyze_density(
+    metal_only,
+    "CMP_TEST",
+    tile_cols=2,
+    tile_rows=2,
+  )
+  assert_true(approx(rep7.chip_area_um2, 0.5))
+  assert_true(approx(rep7.layers[0].density_ratio, 1.0))
+  assert_true(approx(rep7.max_tile_density, 1.0))
+  // Single-layer non-uniform tile test: left [0..500, 0..1000] + tiny corner mark [900..1000, 900..1000]
+  let single = @gdsii.GdsLibrary::new("CMP1", cells=[
+    @gdsii.GdsCell::new("T", elements=[
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 500, 1000)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 900, 900, 1000, 1000)),
+    ]),
+  ])
+  let rep_s = @gdsii.analyze_density(single, "T", tile_cols=2, tile_rows=2)
+  assert_true(approx(rep_s.chip_area_um2, 1.0))
+  assert_true(approx(rep_s.max_tile_density, 1.0))
+  assert_true(approx(rep_s.min_tile_density, 0.0))
+}
+
+///|
+test "rotated and reflected AREF flattening matches exact lattice coordinates" {
+  let unit = @gdsii.GdsCell::new("U", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::rect(1, 0, 0, 0, 10, 20)),
+  ])
+  let top = @gdsii.GdsCell::new("TOP", elements=[
+    @gdsii.Aref(
+      @gdsii.Aref::new(
+        "U",
+        2,
+        2,
+        @gdsii.Point::new(100, 100),
+        @gdsii.Point::new(100, 300),
+        @gdsii.Point::new(-100, 100),
+        angle=Some(90.0),
+      ),
+    ),
+  ])
+  let lib = @gdsii.GdsLibrary::new("ROT_AR", cells=[unit, top])
+  let flat = @gdsii.flatten_cell(lib, "TOP")
+  assert_eq(flat.polygons.length(), 4)
+  let bb = flat.bbox.unwrap()
+  // Each 10x20 rotated 90 deg becomes [-20..0, 0..10]; col step=(0,100), row step=(-100,0)
+  // Origins: (100,100), (0,100), (100,200), (0,200) -> x in [-20..100], y in [100..210]
+  assert_true(approx(bb.min_x, -20.0))
+  assert_true(approx(bb.max_x, 100.0))
+  assert_true(approx(bb.min_y, 100.0))
+  assert_true(approx(bb.max_y, 210.0))
+}
+
+///|
+test "clip_flattened_to_library re-exports clipped GDSII bytes cleanly" {
+  let nand = @gdsii.sample_cmos_nand2()
+  let flat = @gdsii.flatten_cell(nand, "NAND2_X1")
+  let clip_box = @gdsii.BBox::new(0.0, 0.0, 2000.0, 2500.0)
+  let clipped = @gdsii.clip_flattened_to_library(
+    flat,
+    nand.user_unit_per_dbu,
+    nand.meters_per_dbu,
+    clip_bbox=Some(clip_box),
+  )
+  let raw = @gdsii.encode_library(clipped)
+  let rt = @gdsii.decode_bytes(raw)
+  let rt_flat = @gdsii.flatten_cell(rt, "NAND2_X1")
+  let bb = rt_flat.bbox.unwrap()
+  assert_true(bb.min_x >= 0.0 && bb.max_x <= 2000.0)
+  assert_true(bb.min_y >= 0.0 && bb.max_y <= 2500.0)
+}
+
+///|
+test "built-in IC samples decode, encode, and flatten cleanly" {
+  let nand = @gdsii.sample_cmos_nand2()
+  assert_eq(@gdsii.top_cells(nand), ["NAND2_X1"])
+  let nand_flat = @gdsii.flatten_cell(nand, "NAND2_X1")
+  assert_true(nand_flat.polygons.length() >= 20)
+  assert_eq(nand_flat.texts.length(), 5)
+  let sram = @gdsii.sample_sram_4x4()
+  assert_eq(@gdsii.top_cells(sram), ["SRAM_4X4_TOP"])
+  assert_eq(@gdsii.find_cycles(sram), [])
+  let sram_flat = @gdsii.flatten_cell(sram, "SRAM_4X4_TOP")
+  // 16 bitcells * (7 polys + 2*2 via polys = 11) + 4 decoders*3 + 1 path = 189 polys!
+  assert_eq(sram_flat.polygons.length(), 189)
+  let sram_bytes = @gdsii.encode_library(sram)
+  assert_eq(@gdsii.decode_bytes(sram_bytes), sram)
+  let defects_raw = @gdsii.sample_audit_defects()
+  let defects_lib = @gdsii.decode_bytes(defects_raw)
+  assert_true(@gdsii.find_cycles(defects_lib).length() >= 1)
+}

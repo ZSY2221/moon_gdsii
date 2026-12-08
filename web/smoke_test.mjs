@@ -32,7 +32,7 @@ function framePayload(optsObj, gdsBytes) {
 async function testEngine(label, exp) {
   const dec = new TextDecoder();
 
-  // Sample 0: CMOS NAND2 (2 real Enclosure DRC violations: CO.E.M1 + VIA1.E.M2)
+  // Sample 0: CMOS NAND2 (audit-clean, DRC-clean = 0, 5 nets, 4 MOS)
   const s0 = invoke(exp, 4, new Uint8Array(0), 0);
   assert.equal(s0.status, 0);
   const lib0 = JSON.parse(dec.decode(invoke(exp, 1, s0.out, 5).out));
@@ -42,33 +42,48 @@ async function testEngine(label, exp) {
   assert.equal(lib0.audit.warning_count, 0);
   const den0 = JSON.parse(dec.decode(invoke(exp, 7, s0.out, 0, 4, 4).out));
   assert.equal(den0.density.layers.length, 9);
+  for (const t of den0.density.tiles) {
+    assert.ok(t.density_ratio >= 0 && t.density_ratio <= 1.0);
+  }
   const drc0 = JSON.parse(dec.decode(invoke(exp, 8, s0.out, 0).out));
-  assert.equal(drc0.drc.violation_count, 2);
-  assert.deepEqual(
-    drc0.drc.violations.map((v) => v.rule_name),
-    ["CO.E.M1", "VIA1.E.M2"]
-  );
+  assert.equal(drc0.drc.violation_count, 0);
+  const conn0 = JSON.parse(dec.decode(invoke(exp, 12, s0.out, 0).out));
+  assert.equal(conn0.netlist.net_count, 5);
+  assert.equal(conn0.mos.gate_count, 4);
 
-  // Sample 1: 4x4 SRAM Hierarchy (189 flat polys, 31 deterministic spacing violations)
+  // Sample 1: 4x4 SRAM Hierarchy (189 flat polys, 0 DRC, 68 MOS, single-layer CMP 0..1)
   const s1 = invoke(exp, 4, new Uint8Array(0), 1);
   assert.equal(s1.status, 0);
   const lib1 = JSON.parse(dec.decode(invoke(exp, 1, s1.out, 5).out));
   assert.equal(lib1.ok, true);
+  assert.equal(lib1.audit.error_count, 0);
+  assert.equal(lib1.audit.warning_count, 0);
   assert.deepEqual(lib1.top_cells, ["SRAM_4X4_TOP"]);
   const sramIdx = lib1.cells.findIndex((c) => c.name === "SRAM_4X4_TOP");
   const flat1 = JSON.parse(dec.decode(invoke(exp, 2, s1.out, sramIdx, -1, 0).out));
   assert.equal(flat1.polygons.length, 189);
   const drc1 = JSON.parse(dec.decode(invoke(exp, 8, s1.out, sramIdx).out));
-  assert.equal(drc1.drc.violation_count, 31);
+  assert.equal(drc1.drc.violation_count, 0);
+  const den1m2 = JSON.parse(dec.decode(invoke(exp, 11, s1.out, sramIdx, 9, 0).out));
+  assert.deepEqual(den1m2.density.cmp_layer, [9, 0]);
+  for (const t of den1m2.density.tiles) {
+    assert.ok(t.density_ratio >= 0 && t.density_ratio <= 1.0);
+  }
+  const conn1 = JSON.parse(dec.decode(invoke(exp, 12, s1.out, sramIdx).out));
+  assert.equal(conn1.mos.gate_count, 68);
 
-  // Sample 2: Defect sample audit
+  // Sample 2: Defect sample audit & 6 Manhattan DRC violations
   const s2 = invoke(exp, 4, new Uint8Array(0), 2);
   assert.equal(s2.status, 0);
   const aud2 = JSON.parse(dec.decode(invoke(exp, 6, s2.out, 5).out));
   assert.ok(aud2.audit.error_count >= 5);
   assert.ok(aud2.audit.warning_count >= 3);
+  const lib2 = JSON.parse(dec.decode(invoke(exp, 1, s2.out, 5).out));
+  const defIdx = lib2.cells.findIndex((c) => c.name === "DEFECTIVE_TOP");
+  const drc2 = JSON.parse(dec.decode(invoke(exp, 8, s2.out, defIdx).out));
+  assert.equal(drc2.drc.violation_count, 6);
 
-  // Sample 3: 5-Stage CMOS Ring Oscillator (9 layers, audit-clean, DRC-clean = 0)
+  // Sample 3: 5-Stage CMOS Ring Oscillator (9 layers, audit-clean, 0 DRC, 7 nets, 10 MOS)
   const s3 = invoke(exp, 4, new Uint8Array(0), 3);
   assert.equal(s3.status, 0);
   const lib3 = JSON.parse(dec.decode(invoke(exp, 1, s3.out, 5).out));
@@ -80,6 +95,29 @@ async function testEngine(label, exp) {
   assert.equal(drc3.drc.violation_count, 0);
   const den3 = JSON.parse(dec.decode(invoke(exp, 7, s3.out, oscIdx, 4, 4).out));
   assert.equal(den3.density.layers.length, 9);
+  assert.deepEqual(den3.density.cmp_layer, [7, 0]);
+  for (const t of den3.density.tiles) {
+    assert.ok(t.density_ratio >= 0 && t.density_ratio <= 1.0);
+  }
+  const conn3 = JSON.parse(dec.decode(invoke(exp, 12, s3.out, oscIdx).out));
+  assert.equal(conn3.netlist.net_count, 7);
+  assert.equal(conn3.mos.gate_count, 10);
+  const netNames3 = conn3.netlist.nets.map((n) => n.name);
+  assert.ok(netNames3.includes("VDD"));
+  assert.ok(netNames3.includes("GND"));
+  assert.ok(netNames3.includes("OSC_OUT"));
+
+  // cmd 13: Orthogonal boolean engine RPC
+  const enc = new TextEncoder();
+  const boolReq = enc.encode(JSON.stringify({
+    op: "sub",
+    a: [[[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]]],
+    b: [[[20, 20], [80, 20], [80, 80], [20, 80], [20, 20]]],
+  }));
+  const boolRes = JSON.parse(dec.decode(invoke(exp, 13, boolReq).out));
+  assert.equal(boolRes.ok, true);
+  assert.equal(boolRes.polygons.length, 1);
+  assert.equal(boolRes.total_area_dbu2, 6400);
 
   // cmd 9: Binary stream & IBM REAL8 UNITS inspection
   const rec3 = JSON.parse(dec.decode(invoke(exp, 9, s3.out, 0, 32).out));
@@ -105,7 +143,7 @@ async function testEngine(label, exp) {
   assert.equal(expLib.cells[0].name, "SRAM_4X4_TOP");
 
   console.log(
-    `[smoke_test] ${label}: ALL PASS (RingOsc=9 layers/0 DRC, SRAM=189 polys/31 DRC, NAND2=2 DRC, REAL8=${rec3.units_real8.user_unit.hex}, SVG=${svgRes.out.length}B)`
+    `[smoke_test] ${label}: ALL PASS (RingOsc=0 DRC/7 nets/10 MOS, SRAM=189 polys/0 DRC/68 MOS, NAND2=0 DRC/5 nets/4 MOS, Defects=6 DRC, REAL8=${rec3.units_real8.user_unit.hex}, SVG=${svgRes.out.length}B)`
   );
 }
 

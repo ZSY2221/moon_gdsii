@@ -16,6 +16,20 @@ const FALLBACK_COLORS = [
   "#38BDF8", "#34D399", "#F87171", "#FBBF24", "#2DD4BF", "#E879F9",
 ];
 
+const CMP_LAYER_PRIORITY = [
+  [7, 0],
+  [9, 0],
+  [3, 0],
+  [2, 0],
+  [1, 0],
+];
+
+const PRESETS_25D = {
+  iso: { yaw: -0.64, pitch: 0.62 },
+  side: { yaw: -0.18, pitch: 0.22 },
+  top: { yaw: 0.0, pitch: 1.42 },
+};
+
 function getLayerMeta(layer, datatype) {
   const theme = state.theme;
   const known = LAYER_META[layer];
@@ -106,21 +120,28 @@ const state = {
   zExplode: 1.25,
   flatData: null,
   density: null,
+  cmpLayer: null, // [layer, datatype]
+  netlist: null,
+  mos: null,
+  tracedNetId: -1,
+  tracedPolySet: new Set(),
+  showMosOverlay: false,
   drc: null,
+  drcFocus: null, // { bbox, ruleName, loc, msg }
   recordsPage: { offset: 0, limit: 64, total_records: 0, byte_length: 0, units_real8: null, records: [] },
   hiddenLayers: new Set(),
   activeLayerKey: null,
   selectedPolyIdx: -1,
-  highlightBBox: null, // { bbox, label, untilMs }
+  highlightBBox: null, // { bbox, label, untilMs, persistent }
   hoveredCmpTile: null,
   issueFilter: "all",
   selectedIssueKey: null,
   rulers: [], // [{ x1, y1, x2, y2 }]
-  rulerDraft: null, // { x1, y1, x2, y2, snapped }
-  snapPoint: null, // { x, y }
+  rulerDraft: null,
+  snapPoint: null,
   cam: { x: 0, y: 0, scale: 1 },
   cam3d: { yaw: -0.64, pitch: 0.62, scale: 1, panX: 0, panY: 0 },
-  anim: null, // { type: "fly", t0, dur, cam0, cam1 } | { type: "25d", t0, dur, from, to }
+  anim: null,
   stackProgress: 0,
   dragging: false,
   dragPan3d: false,
@@ -141,16 +162,32 @@ const els = {
   dockLeft: document.getElementById("dock-left"),
   dockRight: document.getElementById("dock-right"),
   layerList: document.getElementById("layer-list"),
+  mosLayerToggle: document.getElementById("mos-layer-toggle"),
+  cbMosOverlay: document.getElementById("cb-mos-overlay"),
+  mosOverlayCnt: document.getElementById("mos-overlay-cnt"),
   cellList: document.getElementById("cell-list"),
   cellCount: document.getElementById("cell-count-badge"),
   kpiStrip: document.getElementById("kpi-strip"),
   chipAreaPill: document.getElementById("chip-area-pill"),
   densityBars: document.getElementById("density-bars"),
+  cmpLayerSelect: document.getElementById("cmp-layer-select"),
+  cmpLayerSelectFloat: document.getElementById("cmp-layer-select-float"),
+  cmpControls: document.getElementById("cmp-controls"),
+  cmpWindowBadgeFloat: document.getElementById("cmp-window-badge-float"),
+  cmpWindowBar: document.getElementById("cmp-window-bar"),
   cmpRange: document.getElementById("cmp-window-range"),
   cmpMinimap: document.getElementById("cmp-minimap"),
+  tabNetsBadge: document.getElementById("tab-nets-badge"),
+  netsKpiStrip: document.getElementById("nets-kpi-strip"),
+  netList: document.getElementById("net-list"),
+  mosList: document.getElementById("mos-list"),
+  btnToggleMosPanel: document.getElementById("btn-toggle-mos-panel"),
   drcBanner: document.getElementById("drc-banner"),
   issuesList: document.getElementById("issues-list"),
   tabDrcBadge: document.getElementById("tab-drc-badge"),
+  drcFloatBar: document.getElementById("drc-float-bar"),
+  drcFloatTag: document.getElementById("drc-float-tag"),
+  drcFloatMsg: document.getElementById("drc-float-msg"),
   real8Offset: document.getElementById("real8-offset"),
   real8Card: document.getElementById("real8-card"),
   recPageLabel: document.getElementById("rec-page-label"),
@@ -158,11 +195,15 @@ const els = {
   stackControls: document.getElementById("stack-controls"),
   zExplodeSlider: document.getElementById("z-explode-slider"),
   zExplodeVal: document.getElementById("z-explode-val"),
+  tracePill: document.getElementById("trace-pill"),
+  tracePillTxt: document.getElementById("trace-pill-txt"),
   rulerPill: document.getElementById("ruler-pill"),
   rulerCountTxt: document.getElementById("ruler-count-txt"),
   polyCard: document.getElementById("poly-card"),
   icTitle: document.getElementById("ic-title"),
   icBody: document.getElementById("ic-body"),
+  icActions: document.getElementById("ic-actions"),
+  icNetName: document.getElementById("ic-net-name"),
   scaleBar: document.getElementById("scale-bar"),
   scaleLabel: document.getElementById("scale-label"),
   cursorCoords: document.getElementById("cursor-coords"),
@@ -266,7 +307,7 @@ function fitToView(animate = false) {
     scale: Math.min((w * 0.78) / dx, (h * 0.76) / dy),
   };
   const isoSpan = Math.max(dx, dy) * 1.45;
-  state.cam3d.scale = Math.min(w, h) * 0.64 / isoSpan;
+  state.cam3d.scale = Math.min(w, h) * 0.62 / isoSpan;
   state.cam3d.panX = 0;
   state.cam3d.panY = 0;
   if (animate) {
@@ -297,7 +338,16 @@ function computeVisibleBBox() {
   return bb;
 }
 
-function flyToBBox(bb, label) {
+function clearDrcHighlight() {
+  state.highlightBBox = null;
+  state.drcFocus = null;
+  state.selectedIssueKey = null;
+  els.drcFloatBar.classList.add("hidden");
+  renderAuditAndDrc();
+  scheduleRender();
+}
+
+function flyToBBox(bb, label, drcDetails = null) {
   if (!bb) return;
   if (state.viewMode === "25d") {
     setViewMode("2d");
@@ -305,15 +355,27 @@ function flyToBBox(bb, label) {
   const rect = els.canvas.getBoundingClientRect();
   const w = Math.max(120, rect.width);
   const h = Math.max(120, rect.height);
-  const spanX = Math.max(220, (bb.max_x - bb.min_x) * 4.2);
-  const spanY = Math.max(220, (bb.max_y - bb.min_y) * 4.2);
+  const uu = state.lib ? state.lib.user_unit_per_dbu : 0.001;
+  const minContextDbu = 1.8 / Math.max(1e-6, uu);
+  const boxSpan = Math.max(bb.max_x - bb.min_x, bb.max_y - bb.min_y);
+  const span = Math.max(boxSpan * 5.5, minContextDbu);
   const target = {
     x: 0.5 * (bb.min_x + bb.max_x),
     y: 0.5 * (bb.min_y + bb.max_y),
-    scale: Math.min((w * 0.65) / spanX, (h * 0.65) / spanY),
+    scale: Math.min((w * 0.70) / span, (h * 0.70) / span),
   };
-  state.highlightBBox = { bbox: bb, label, untilMs: performance.now() + 2600 };
-  state.anim = { type: "fly", t0: performance.now(), dur: 300, cam0: { ...state.cam }, cam1: target };
+  if (drcDetails) {
+    state.drcFocus = drcDetails;
+    els.drcFloatTag.textContent = drcDetails.ruleName;
+    els.drcFloatMsg.textContent = `${drcDetails.loc} · ${drcDetails.msg}`;
+    els.drcFloatBar.classList.remove("hidden");
+    state.highlightBBox = { bbox: bb, label, untilMs: Infinity, persistent: true };
+  } else {
+    state.drcFocus = null;
+    els.drcFloatBar.classList.add("hidden");
+    state.highlightBBox = { bbox: bb, label, untilMs: performance.now() + 2600, persistent: false };
+  }
+  state.anim = { type: "fly", t0: performance.now(), dur: 280, cam0: { ...state.cam }, cam1: target };
   scheduleRender();
 }
 
@@ -380,10 +442,42 @@ function showPolygonCard(idx) {
     <span class="ic-k">来源单元</span><span class="ic-v">${p.source_cell}</span>
     <span class="ic-k">顶点数</span><span class="ic-v">${p.points.length}</span>
     <span class="ic-k">面积</span><span class="ic-v">${areaUm.toFixed(4)} µm²</span>
-    <span class="ic-k">宽度 × 高度</span><span class="ic-v">${formatPhysical(maxX - minX)} × ${formatPhysical(maxY - minY)}</span>
-    <span class="ic-k">DBU 包围盒</span><span class="ic-v">[${Math.round(minX)},${Math.round(minY)}]–[${Math.round(maxX)},${Math.round(maxY)}]</span>
+    <span class="ic-k">宽 × 高</span><span class="ic-v">${formatPhysical(maxX - minX)} × ${formatPhysical(maxY - minY)}</span>
+    <span class="ic-k">包围盒</span><span class="ic-v">[${Math.round(minX)},${Math.round(minY)}]–[${Math.round(maxX)},${Math.round(maxY)}]</span>
   `;
+  const netId = state.netlist && state.netlist.poly_to_net ? state.netlist.poly_to_net[idx] : -1;
+  if (netId >= 0 && state.netlist.nets[netId]) {
+    const net = state.netlist.nets[netId];
+    els.icNetName.textContent = `Net: ${net.name}`;
+    els.icActions.classList.remove("hidden");
+  } else {
+    els.icActions.classList.add("hidden");
+  }
   els.polyCard.classList.remove("hidden");
+}
+
+function setTracedNet(netId) {
+  if (netId < 0 || !state.netlist || !state.netlist.nets[netId]) {
+    state.tracedNetId = -1;
+    state.tracedPolySet = new Set();
+    els.tracePill.classList.add("hidden");
+  } else {
+    const net = state.netlist.nets[netId];
+    state.tracedNetId = netId;
+    state.tracedPolySet = new Set(net.poly_indices);
+    els.tracePillTxt.textContent = `Net Trace: ${net.name} · ${net.layers.length} 层 · ${net.via_count} 过孔`;
+    els.tracePill.classList.remove("hidden");
+  }
+  renderNetsAndMos();
+  scheduleRender();
+}
+
+function setMosOverlay(on) {
+  state.showMosOverlay = Boolean(on);
+  els.cbMosOverlay.checked = state.showMosOverlay;
+  els.mosLayerToggle.classList.toggle("selected", state.showMosOverlay);
+  els.btnToggleMosPanel.classList.toggle("active", state.showMosOverlay);
+  scheduleRender();
 }
 
 function findSnapVertex(sx, sy, w, h) {
@@ -432,10 +526,12 @@ function updateAnimations() {
     if (t >= 1) state.anim = null;
     else keepGoing = true;
   }
-  if (state.highlightBBox && now < state.highlightBBox.untilMs) {
-    keepGoing = true;
-  } else if (state.highlightBBox && now >= state.highlightBBox.untilMs) {
-    state.highlightBBox = null;
+  if (state.highlightBBox) {
+    if (state.highlightBBox.persistent || now < state.highlightBBox.untilMs) {
+      keepGoing = true;
+    } else {
+      state.highlightBBox = null;
+    }
   }
   if (keepGoing) scheduleRender();
 }
@@ -495,25 +591,26 @@ function drawPolygonPath2D(ctx, pts, w, h) {
   ctx.closePath();
 }
 
-function cmpTileHeat(ratio, dMin, dMax) {
-  const norm = dMax > dMin + 1e-9 ? (ratio - dMin) / (dMax - dMin) : 0.5;
-  if (norm < 0.35) {
+function cmpTileHeat(ratio) {
+  if (ratio < 0.20) {
     return {
-      isHot: false,
-      fill: `rgba(34, 211, 238, ${(0.14 + norm * 0.28).toFixed(3)})`,
-      border: "#22D3EE",
+      zone: "low",
+      fill: `rgba(6, 182, 212, ${(0.14 + ratio * 0.45).toFixed(3)})`,
+      border: "#06B6D4",
     };
   }
-  if (norm < 0.72) {
+  if (ratio <= 0.75) {
+    const norm = (ratio - 0.20) / 0.55;
     return {
-      isHot: false,
-      fill: `rgba(34, 197, 94, ${(0.18 + (norm - 0.35) * 0.35).toFixed(3)})`,
+      zone: "ok",
+      fill: `rgba(34, 197, 94, ${(0.18 + norm * 0.24).toFixed(3)})`,
       border: "#22C55E",
     };
   }
+  const over = Math.min(1, (ratio - 0.75) / 0.25);
   return {
-    isHot: true,
-    fill: `rgba(249, 115, 22, ${(0.24 + (norm - 0.72) * 0.55).toFixed(3)})`,
+    zone: "high",
+    fill: `rgba(249, 115, 22, ${(0.28 + over * 0.34).toFixed(3)})`,
     border: "#F97316",
   };
 }
@@ -528,22 +625,83 @@ function draw2DOrCmp(ctx, w, h) {
   });
 
   const isCmp = state.viewMode === "cmp";
-  if (isCmp) ctx.save(), (ctx.globalAlpha = 0.42);
+  const tracing = state.tracedNetId >= 0;
+  const cmpKey = state.cmpLayer ? layerKey(state.cmpLayer[0], state.cmpLayer[1]) : "";
+  const traceStroke = state.theme === "light" ? "#0284C7" : "#22D3EE";
 
   for (const idx of sortedIndices) {
     const p = polys[idx];
-    if (state.hiddenLayers.has(layerKey(p.layer, p.datatype)) || p.points.length < 3) continue;
+    const lkey = layerKey(p.layer, p.datatype);
+    if (state.hiddenLayers.has(lkey) || p.points.length < 3) continue;
+    const inTrace = tracing && state.tracedPolySet.has(idx);
+    if (tracing && inTrace) continue; // draw traced polygons crisply on top after dimmed pass
+
+    ctx.save();
+    if (tracing) {
+      ctx.globalAlpha = 0.18;
+    } else if (isCmp) {
+      ctx.globalAlpha = lkey === cmpKey ? 0.78 : 0.16;
+    }
     const { pat, meta } = getCanvasPattern(ctx, p.layer, p.datatype);
     drawPolygonPath2D(ctx, p.points, w, h);
     ctx.fillStyle = pat || hexToRgba(meta.color, state.fillAlpha);
     ctx.fill();
     ctx.strokeStyle = meta.color;
-    ctx.lineWidth = idx === state.selectedPolyIdx ? 2.2 : 1.1;
+    ctx.lineWidth = idx === state.selectedPolyIdx ? 2.2 : 1.05;
     ctx.stroke();
     if (idx === state.selectedPolyIdx) {
       ctx.fillStyle = hexToRgba("#F59E0B", 0.25);
       ctx.fill();
     }
+    ctx.restore();
+  }
+
+  // Traced net overlay pass in 2D
+  if (tracing) {
+    for (const idx of sortedIndices) {
+      if (!state.tracedPolySet.has(idx)) continue;
+      const p = polys[idx];
+      if (state.hiddenLayers.has(layerKey(p.layer, p.datatype)) || p.points.length < 3) continue;
+      const meta = getLayerMeta(p.layer, p.datatype);
+      ctx.save();
+      drawPolygonPath2D(ctx, p.points, w, h);
+      ctx.fillStyle = hexToRgba(meta.color, 0.56);
+      ctx.fill();
+      ctx.strokeStyle = traceStroke;
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Derived MOS channel overlay (Active ∩ Poly)
+  if (state.showMosOverlay && state.mos && state.mos.gates) {
+    ctx.save();
+    const mosColor = state.theme === "light" ? "#DB2777" : "#EC4899";
+    ctx.font = "700 10px ui-monospace, Consolas, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const g of state.mos.gates) {
+      if (g.points.length < 3) continue;
+      drawPolygonPath2D(ctx, g.points, w, h);
+      ctx.fillStyle = "rgba(236, 72, 153, 0.36)";
+      ctx.fill();
+      ctx.strokeStyle = mosColor;
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+      const [gx0, gy0] = worldToScreen(g.bbox.min_x, g.bbox.max_y, w, h);
+      const [gx1, gy1] = worldToScreen(g.bbox.max_x, g.bbox.min_y, w, h);
+      if (Math.abs(gx1 - gx0) >= 24 && Math.abs(gy1 - gy0) >= 16) {
+        const tag = `${g.kind[0]} ${g.w_over_l.toFixed(1)}`;
+        const mx = 0.5 * (gx0 + gx1);
+        const my = 0.5 * (gy0 + gy1);
+        ctx.fillStyle = state.theme === "light" ? "rgba(255,255,255,0.9)" : "rgba(11,15,20,0.88)";
+        ctx.fillRect(mx - 18, my - 7, 36, 14);
+        ctx.fillStyle = mosColor;
+        ctx.fillText(tag, mx, my);
+      }
+    }
+    ctx.restore();
   }
 
   // Hierarchy instance bounding boxes when Flattened overlay is toggled off
@@ -571,36 +729,54 @@ function draw2DOrCmp(ctx, w, h) {
     ctx.restore();
   }
 
-  if (isCmp) ctx.restore();
-
-  // Text Labels
+  // Text Labels (sorted priority so top-level ports stay visible and overlapping micro-labels skip cleanly on narrow zoom)
   if (state.flatData && state.flatData.texts.length) {
     ctx.save();
     ctx.font = "600 9.5px ui-monospace, Consolas, monospace";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    for (const tx of state.flatData.texts) {
+    const tracedLabels = tracing && state.netlist.nets[state.tracedNetId]
+      ? new Set(state.netlist.nets[state.tracedNetId].labels)
+      : null;
+    const orderedTexts = [...state.flatData.texts].sort((a, b) => {
+      const pa = a.text === "IN" || a.text === "OUT" ? 1 : 0;
+      const pb = b.text === "IN" || b.text === "OUT" ? 1 : 0;
+      return pa - pb;
+    });
+    const placedBoxes = [];
+    for (const tx of orderedTexts) {
+      const isTracedLbl = tracedLabels ? tracedLabels.has(tx.text) : false;
       const [sx, sy] = worldToScreen(tx.x, tx.y, w, h);
       const tw = ctx.measureText(tx.text).width + 6;
-      ctx.fillStyle = state.theme === "light" ? "rgba(255,255,255,0.9)" : "rgba(11,15,20,0.88)";
-      ctx.fillRect(sx - tw * 0.5, sy - 7, tw, 14);
-      ctx.strokeStyle = getLayerMeta(tx.layer, tx.texttype).color;
-      ctx.lineWidth = 0.9;
-      ctx.strokeRect(sx - tw * 0.5, sy - 7, tw, 14);
-      ctx.fillStyle = state.theme === "light" ? "#111827" : "#F9FAFB";
+      const bx0 = sx - tw * 0.5;
+      const by0 = sy - 7;
+      const bx1 = sx + tw * 0.5;
+      const by1 = sy + 7;
+      if (!isTracedLbl && (tx.text === "IN" || tx.text === "OUT")) {
+        const collides = placedBoxes.some(
+          (pb) => bx0 < pb[2] + 2 && bx1 + 2 > pb[0] && by0 < pb[3] + 2 && by1 + 2 > pb[1]
+        );
+        if (collides) continue;
+      }
+      placedBoxes.push([bx0, by0, bx1, by1]);
+      ctx.globalAlpha = tracing && !isTracedLbl ? 0.28 : 1.0;
+      ctx.fillStyle = state.theme === "light" ? "rgba(255,255,255,0.92)" : "rgba(11,15,20,0.9)";
+      ctx.fillRect(bx0, by0, tw, 14);
+      ctx.strokeStyle = isTracedLbl ? traceStroke : getLayerMeta(tx.layer, tx.texttype).color;
+      ctx.lineWidth = isTracedLbl ? 1.5 : 0.9;
+      ctx.strokeRect(bx0, by0, tw, 14);
+      ctx.fillStyle = isTracedLbl ? traceStroke : state.theme === "light" ? "#111827" : "#F9FAFB";
       ctx.fillText(tx.text, sx, sy);
     }
     ctx.restore();
   }
 
-  // CMP 4x4 Tile Heatmap Overlay (relative cool-to-hot gradient)
+  // Single-layer CMP 4x4 Tile Heatmap Overlay (strict 0.0% - 100.0%)
   if (isCmp && state.density && state.density.tiles) {
     ctx.save();
     ctx.font = "700 11.5px ui-monospace, Consolas, monospace";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    const dMin = state.density.min_tile_density || 0;
-    const dMax = Math.max(dMin + 1e-6, state.density.max_tile_density || 1);
     for (const tile of state.density.tiles) {
       const bb = tile.bbox;
       const [x0, y0] = worldToScreen(bb.min_x, bb.max_y, w, h);
@@ -609,26 +785,26 @@ function draw2DOrCmp(ctx, w, h) {
       const ry = Math.min(y0, y1);
       const rw = Math.abs(x1 - x0);
       const rh = Math.abs(y1 - y0);
-      const pct = tile.density_ratio * 100;
-      const heat = cmpTileHeat(tile.density_ratio, dMin, dMax);
+      const pct = Math.min(100, Math.max(0, tile.density_ratio * 100));
+      const heat = cmpTileHeat(tile.density_ratio);
       const isHovered = state.hoveredCmpTile && state.hoveredCmpTile.col === tile.col && state.hoveredCmpTile.row === tile.row;
       ctx.fillStyle = heat.fill;
       ctx.fillRect(rx, ry, rw, rh);
-      ctx.setLineDash(heat.isHot ? [5, 3] : []);
-      ctx.strokeStyle = isHovered ? "#22D3EE" : heat.isHot ? heat.border : "rgba(148,163,184,0.5)";
-      ctx.lineWidth = isHovered ? 2.2 : heat.isHot ? 1.6 : 1;
+      ctx.setLineDash(heat.zone === "high" ? [5, 3] : []);
+      ctx.strokeStyle = isHovered ? "#22D3EE" : heat.border;
+      ctx.lineWidth = isHovered ? 2.4 : 1.1;
       ctx.strokeRect(rx, ry, rw, rh);
       ctx.setLineDash([]);
 
       const label = `${pct.toFixed(1)}%`;
       const lx = rx + rw * 0.5;
       const ly = ry + rh * 0.5;
-      ctx.fillStyle = state.theme === "light" ? "rgba(255,255,255,0.9)" : "rgba(11,15,20,0.88)";
+      ctx.fillStyle = state.theme === "light" ? "rgba(255,255,255,0.92)" : "rgba(11,15,20,0.90)";
       ctx.fillRect(lx - 26, ly - 10, 52, 20);
       ctx.strokeStyle = heat.border;
-      ctx.lineWidth = 1;
+      ctx.lineWidth = 1.1;
       ctx.strokeRect(lx - 26, ly - 10, 52, 20);
-      ctx.fillStyle = heat.isHot ? "#FB923C" : state.theme === "light" ? "#030712" : "#F9FAFB";
+      ctx.fillStyle = state.theme === "light" ? "#030712" : "#F9FAFB";
       ctx.fillText(label, lx, ly);
     }
     ctx.restore();
@@ -637,19 +813,39 @@ function draw2DOrCmp(ctx, w, h) {
   // Rulers
   drawRulers(ctx, w, h);
 
-  // Fly-to violation highlight pulse
+  // Fly-to violation highlight + industrial crosshair guide lines
   if (state.highlightBBox) {
-    const { bbox, label, untilMs } = state.highlightBBox;
+    const { bbox, label, untilMs, persistent } = state.highlightBBox;
     const now = performance.now();
-    const pulse = 0.5 + 0.5 * Math.sin((untilMs - now) * 0.014);
+    const pulse = persistent ? 0.65 + 0.35 * Math.sin(now * 0.008) : 0.5 + 0.5 * Math.sin((untilMs - now) * 0.014);
     const [x0, y0] = worldToScreen(bbox.min_x, bbox.max_y, w, h);
     const [x1, y1] = worldToScreen(bbox.max_x, bbox.min_y, w, h);
     const rx = Math.min(x0, x1) - 4;
     const ry = Math.min(y0, y1) - 4;
     const rw = Math.max(12, Math.abs(x1 - x0) + 8);
     const rh = Math.max(12, Math.abs(y1 - y0) + 8);
+    const cx = rx + rw * 0.5;
+    const cy = ry + rh * 0.5;
+
     ctx.save();
-    ctx.fillStyle = `rgba(239, 68, 68, ${(0.14 + pulse * 0.16).toFixed(3)})`;
+    if (persistent) {
+      // Restrained dashed crosshair guide lines pointing to the violation box
+      ctx.setLineDash([6, 4]);
+      ctx.strokeStyle = "rgba(239, 68, 68, 0.55)";
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(0, cy);
+      ctx.lineTo(rx - 4, cy);
+      ctx.moveTo(rx + rw + 4, cy);
+      ctx.lineTo(w, cy);
+      ctx.moveTo(cx, 0);
+      ctx.lineTo(cx, ry - 4);
+      ctx.moveTo(cx, ry + rh + 4);
+      ctx.lineTo(cx, h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.fillStyle = `rgba(239, 68, 68, ${(0.12 + pulse * 0.14).toFixed(3)})`;
     ctx.fillRect(rx, ry, rw, rh);
     ctx.strokeStyle = "#EF4444";
     ctx.lineWidth = 2.2;
@@ -657,7 +853,7 @@ function draw2DOrCmp(ctx, w, h) {
     if (label) {
       ctx.font = "700 11px ui-monospace, Consolas, monospace";
       const lw = ctx.measureText(label).width + 10;
-      const ly = ry - 20 < 4 ? ry + rh + 2 : ry - 20;
+      const ly = ry - 22 < 46 ? ry + rh + 4 : ry - 22;
       ctx.fillStyle = "#EF4444";
       ctx.fillRect(rx, ly, lw, 18);
       ctx.fillStyle = "#FFFFFF";
@@ -685,7 +881,6 @@ function drawRulers(ctx, w, h) {
     const [x1, y1] = worldToScreen(r.x1, r.y1, w, h);
     const [x2, y2] = worldToScreen(r.x2, r.y2, w, h);
     const [cx, cy] = worldToScreen(r.x2, r.y1, w, h);
-    // Orthogonal ΔX / ΔY guide legs
     ctx.setLineDash([4, 3]);
     ctx.strokeStyle = "rgba(34, 211, 238, 0.5)";
     ctx.lineWidth = 1;
@@ -695,20 +890,17 @@ function drawRulers(ctx, w, h) {
     ctx.lineTo(x2, y2);
     ctx.stroke();
     ctx.setLineDash([]);
-    // Direct ruler line
     ctx.strokeStyle = "#22D3EE";
     ctx.lineWidth = 1.8;
     ctx.beginPath();
     ctx.moveTo(x1, y1);
     ctx.lineTo(x2, y2);
     ctx.stroke();
-    // Endpoints
     ctx.fillStyle = "#22D3EE";
     ctx.beginPath();
     ctx.arc(x1, y1, 3.5, 0, Math.PI * 2);
     ctx.arc(x2, y2, 3.5, 0, Math.PI * 2);
     ctx.fill();
-    // Label capsule
     const dx = Math.abs(r.x2 - r.x1);
     const dy = Math.abs(r.y2 - r.y1);
     const dist = Math.hypot(dx, dy);
@@ -757,15 +949,15 @@ function draw25DStack(ctx, w, h) {
   const subTop = cs.getPropertyValue("--substrate-top").trim();
   const subSide = cs.getPropertyValue("--substrate-side").trim();
   const subStroke = cs.getPropertyValue("--substrate-stroke").trim();
+  const tracing = state.tracedNetId >= 0;
+  const traceGlow = state.theme === "light" ? "#0284C7" : "#22D3EE";
 
-  // Build renderable prism items: Substrate + visible polygons
-  const padSub = span * 0.05;
-  const subPts = [
-    [bb.min_x - padSub, bb.min_y - padSub],
-    [bb.max_x + padSub, bb.min_y - padSub],
-    [bb.max_x + padSub, bb.max_y + padSub],
-    [bb.min_x - padSub, bb.max_y + padSub],
-  ];
+  const padSub = span * 0.06;
+  const sx0 = bb.min_x - padSub;
+  const sy0 = bb.min_y - padSub;
+  const sx1 = bb.max_x + padSub;
+  const sy1 = bb.max_y + padSub;
+  const subPts = [[sx0, sy0], [sx1, sy0], [sx1, sy1], [sx0, sy1]];
 
   const items = [{
     pts: subPts,
@@ -775,36 +967,64 @@ function draw25DStack(ctx, w, h) {
     topFill: subTop,
     sideFill: subSide,
     isVia: false,
+    isSubstrate: true,
+    inTrace: false,
     layer: 0,
     zOrder: -1,
+    alpha: 1.0,
   }];
 
-  for (const p of polys) {
+  for (let idx = 0; idx < polys.length; idx++) {
+    const p = polys[idx];
     if (state.hiddenLayers.has(layerKey(p.layer, p.datatype)) || p.points.length < 3) continue;
     const meta = getLayerMeta(p.layer, p.datatype);
+    const inTrace = tracing && state.tracedPolySet.has(idx);
     const z0 = meta.z * zUnit;
     const z1 = z0 + Math.max(span * 0.012, meta.h * zUnit);
     items.push({
       pts: p.points,
       z0,
       z1,
-      color: meta.color,
-      topFill: hexToRgba(meta.color, meta.via ? 0.82 : Math.min(0.85, state.fillAlpha + 0.18)),
-      sideFill: hexToRgba(meta.color, meta.via ? 0.52 : Math.min(0.65, state.fillAlpha + 0.06)),
+      color: inTrace ? traceGlow : meta.color,
+      topFill: hexToRgba(meta.color, inTrace ? 0.92 : meta.via ? 0.82 : Math.min(0.85, state.fillAlpha + 0.18)),
+      sideFill: hexToRgba(inTrace && meta.via ? traceGlow : meta.color, inTrace ? 0.72 : meta.via ? 0.52 : Math.min(0.65, state.fillAlpha + 0.06)),
       isVia: meta.via,
+      isSubstrate: false,
+      inTrace,
       layer: p.layer,
-      zOrder: meta.z,
+      zOrder: meta.z + (inTrace ? 0.002 : 0),
+      alpha: tracing ? (inTrace ? 1.0 : 0.14) : 1.0,
     });
   }
 
-  // Sort back-to-front by Z layer first, then centroid depth for clean layered explosion
+  if (state.showMosOverlay && state.mos && state.mos.gates) {
+    for (const g of state.mos.gates) {
+      if (g.points.length < 3) continue;
+      const z0 = 0.44 * zUnit;
+      const z1 = z0 + Math.max(span * 0.01, 0.04 * zUnit);
+      items.push({
+        pts: g.points,
+        z0,
+        z1,
+        color: "#EC4899",
+        topFill: "rgba(236, 72, 153, 0.82)",
+        sideFill: "rgba(236, 72, 153, 0.55)",
+        isVia: false,
+        isSubstrate: false,
+        inTrace: false,
+        layer: 0,
+        zOrder: 0.44,
+        alpha: 1.0,
+      });
+    }
+  }
+
   for (const it of items) {
-    let sx = 0, sy = 0;
-    for (const pt of it.pts) sx += pt[0], sy += pt[1];
-    sx /= it.pts.length;
-    sy /= it.pts.length;
-    const pr = project3D(sx, sy, 0.5 * (it.z0 + it.z1), cx, cy, w, h);
-    it.depth = pr.depth;
+    let px = 0, py = 0;
+    for (const pt of it.pts) px += pt[0], py += pt[1];
+    px /= it.pts.length;
+    py /= it.pts.length;
+    it.depth = project3D(px, py, 0.5 * (it.z0 + it.z1), cx, cy, w, h).depth;
   }
   items.sort((a, b) => (a.zOrder !== b.zOrder ? a.zOrder - b.zOrder : b.depth - a.depth));
 
@@ -813,20 +1033,21 @@ function draw25DStack(ctx, w, h) {
     const bot = pts.map((pt) => project3D(pt[0], pt[1], it.z0, cx, cy, w, h));
     const top = pts.map((pt) => project3D(pt[0], pt[1], it.z1, cx, cy, w, h));
 
-    // Side walls (only when prism thickness > 1.5px in screen space)
+    ctx.save();
+    ctx.globalAlpha = it.alpha;
+
     if (Math.abs(top[0].y - bot[0].y) > 1.2) {
       const walls = [];
       for (let i = 0; i + 1 < pts.length; i++) {
-        const wd = 0.5 * (top[i].depth + top[i + 1].depth);
-        walls.push({ i, wd });
+        walls.push({ i, wd: 0.5 * (top[i].depth + top[i + 1].depth) });
       }
       if (pts[0][0] !== pts[pts.length - 1][0] || pts[0][1] !== pts[pts.length - 1][1]) {
         walls.push({ i: pts.length - 1, wd: 0.5 * (top[pts.length - 1].depth + top[0].depth) });
       }
       walls.sort((a, b) => b.wd - a.wd);
       ctx.fillStyle = it.sideFill;
-      ctx.strokeStyle = hexToRgba(it.color, 0.72);
-      ctx.lineWidth = 0.7;
+      ctx.strokeStyle = it.inTrace ? traceGlow : hexToRgba(it.color, 0.72);
+      ctx.lineWidth = it.inTrace && it.isVia ? 1.5 : 0.7;
       for (const wall of walls) {
         const i0 = wall.i;
         const i1 = (i0 + 1) % pts.length;
@@ -851,8 +1072,37 @@ function draw25DStack(ctx, w, h) {
     ctx.fillStyle = it.topFill;
     ctx.fill();
     ctx.strokeStyle = it.color;
-    ctx.lineWidth = 1.05;
+    ctx.lineWidth = it.inTrace ? 2.0 : 1.05;
     ctx.stroke();
+
+    // Restrained Si Substrate isometric grid + label on z = 0 surface
+    if (it.isSubstrate) {
+      ctx.strokeStyle = state.theme === "light" ? "rgba(2, 132, 199, 0.16)" : "rgba(56, 189, 248, 0.14)";
+      ctx.lineWidth = 0.75;
+      const steps = 8;
+      for (let g = 1; g < steps; g++) {
+        const gx = sx0 + ((sx1 - sx0) * g) / steps;
+        const gy = sy0 + ((sy1 - sy0) * g) / steps;
+        const a0 = project3D(gx, sy0, 0, cx, cy, w, h);
+        const a1 = project3D(gx, sy1, 0, cx, cy, w, h);
+        ctx.beginPath();
+        ctx.moveTo(a0.x, a0.y);
+        ctx.lineTo(a1.x, a1.y);
+        ctx.stroke();
+        const b0 = project3D(sx0, gy, 0, cx, cy, w, h);
+        const b1 = project3D(sx1, gy, 0, cx, cy, w, h);
+        ctx.beginPath();
+        ctx.moveTo(b0.x, b0.y);
+        ctx.lineTo(b1.x, b1.y);
+        ctx.stroke();
+      }
+      const lblP = project3D(sx0 + (sx1 - sx0) * 0.08, sy0 + (sy1 - sy0) * 0.06, 0, cx, cy, w, h);
+      ctx.font = "600 10.5px ui-monospace, Consolas, monospace";
+      ctx.fillStyle = state.theme === "light" ? "rgba(15, 23, 42, 0.55)" : "rgba(148, 163, 184, 0.65)";
+      ctx.fillText("Si Substrate", lblP.x, lblP.y + 12);
+    }
+
+    ctx.restore();
   }
 
   // Right-edge compact Z-Layer stack legend in 2.5D mode
@@ -981,24 +1231,14 @@ function buildHierarchyNodes() {
   for (const cyc of state.lib.dag.cycles || []) {
     for (const n of cyc) cycleSet.add(n);
   }
-  const refCounts = new Map();
-  for (const c of state.lib.cells) {
-    const counts = { sref: 0, aref: 0 };
-    for (const el of c.elements) {
-      if (el.kind === "sref") counts.sref++;
-      if (el.kind === "aref") counts.aref++;
-    }
-    refCounts.set(c.name, counts);
-  }
 
   const rows = [];
   const visitedPath = new Set();
   const placed = new Set();
 
   function walk(name, depth, missing = false) {
-    const key = `${name}:${depth}`;
     if (missing) {
-      rows.push({ name, idx: -1, depth, top: false, defect: "MISSING", refs: { sref: 0, aref: 0 } });
+      rows.push({ name, idx: -1, depth, top: false, defect: "MISSING" });
       return;
     }
     const entry = byName.get(name);
@@ -1011,7 +1251,6 @@ function buildHierarchyNodes() {
       depth,
       top: state.lib.top_cells.includes(name),
       defect: inCyc ? "CYCLE" : "",
-      refs: refCounts.get(name),
     });
     if (visitedPath.has(name) || depth > 5) return;
     visitedPath.add(name);
@@ -1077,23 +1316,75 @@ function renderCells() {
   }
 }
 
+function populateCmpSelectors() {
+  const layers = state.density ? state.density.layers : [];
+  const ordered = [];
+  const seen = new Set();
+  for (const [pl, pd] of CMP_LAYER_PRIORITY) {
+    const hit = layers.find((l) => l.layer === pl && l.datatype === pd);
+    if (hit) {
+      ordered.push(hit);
+      seen.add(layerKey(hit.layer, hit.datatype));
+    }
+  }
+  for (const l of layers) {
+    const k = layerKey(l.layer, l.datatype);
+    if (!seen.has(k)) ordered.push(l);
+  }
+
+  const activeVal = state.cmpLayer ? `${state.cmpLayer[0]}:${state.cmpLayer[1]}` : "";
+  for (const sel of [els.cmpLayerSelect, els.cmpLayerSelectFloat]) {
+    sel.innerHTML = "";
+    for (const l of ordered) {
+      const meta = getLayerMeta(l.layer, l.datatype);
+      const opt = document.createElement("option");
+      opt.value = `${l.layer}:${l.datatype}`;
+      opt.textContent = `${meta.name} (${l.layer}:${l.datatype})`;
+      if (opt.value === activeVal) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    if (!ordered.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "无工艺层";
+      sel.appendChild(opt);
+    }
+  }
+}
+
+function switchCmpLayer(layerNum, datatype) {
+  if (!state.lib || !state.lib.cells.length) return;
+  const res = state.engine.callJson(11, state.rawGds, state.selectedCellIdx, layerNum, datatype);
+  if (res.ok && res.density) {
+    state.density = res.density;
+    state.cmpLayer = [layerNum, datatype];
+    renderStatsAndCmp();
+    scheduleRender();
+  }
+}
+
 function renderStatsAndCmp() {
   if (!state.density || !state.flatData) return;
   const d = state.density;
+  if (d.cmp_layer) state.cmpLayer = d.cmp_layer;
   const totalPolys = state.flatData.polygons.length;
   els.chipAreaPill.textContent = `${d.chip_area_um2.toFixed(2)} µm²`;
+
+  const cmpLayerLabel = d.cmp_layer
+    ? `${getLayerMeta(d.cmp_layer[0], d.cmp_layer[1]).name}`
+    : "—";
   els.kpiStrip.innerHTML = `
     <div class="kpi-cell">
-      <div class="kpi-label">芯片面积</div>
+      <div class="kpi-label">芯片包围盒面积</div>
       <div class="kpi-val mono">${d.chip_area_um2.toFixed(2)} µm²</div>
     </div>
     <div class="kpi-cell">
-      <div class="kpi-label">图层 / 图形</div>
+      <div class="kpi-label">工艺层 / 图形数</div>
       <div class="kpi-val mono">${d.layers.length} / ${totalPolys}</div>
     </div>
     <div class="kpi-cell">
-      <div class="kpi-label">CMP 最大 / 最小</div>
-      <div class="kpi-val mono">${(d.max_tile_density * 100).toFixed(1)}% / ${(d.min_tile_density * 100).toFixed(1)}%</div>
+      <div class="kpi-label">${cmpLayerLabel} CMP</div>
+      <div class="kpi-val mono">${(d.min_tile_density * 100).toFixed(1)}%–${(d.max_tile_density * 100).toFixed(1)}%</div>
     </div>
     <div class="kpi-cell">
       <div class="kpi-label">DBU 网格精度</div>
@@ -1119,18 +1410,28 @@ function renderStatsAndCmp() {
     els.densityBars.appendChild(row);
   }
 
-  els.cmpRange.textContent = `${(d.min_tile_density * 100).toFixed(1)}% – ${(d.max_tile_density * 100).toFixed(1)}%`;
+  populateCmpSelectors();
+  const minPct = (d.min_tile_density * 100).toFixed(1);
+  const maxPct = (d.max_tile_density * 100).toFixed(1);
+  els.cmpRange.textContent = `${minPct}%–${maxPct}%`;
+  els.cmpWindowBadgeFloat.textContent = `${minPct}%–${maxPct}% · ${d.cmp_window_pass ? "20–75% PASS" : "单层去重"}`;
+  els.cmpWindowBar.className = "cmp-window-bar mono " + (d.cmp_window_pass ? "pass" : "warn");
+  els.cmpWindowBar.innerHTML = `
+    <span>${cmpLayerLabel} 单层并集口径 (0–100%)</span>
+    <span>${d.cmp_window_pass ? "✓ 满足 20%–75% 工艺窗" : "参考工艺窗 20%–75%"}</span>
+  `;
+
   els.cmpMinimap.innerHTML = "";
   const sortedTiles = [...(d.tiles || [])].sort((a, b) => (b.row !== a.row ? b.row - a.row : a.col - b.col));
   for (const t of sortedTiles) {
-    const pct = t.density_ratio * 100;
-    const heat = cmpTileHeat(t.density_ratio, d.min_tile_density, d.max_tile_density);
+    const pct = Math.min(100, Math.max(0, t.density_ratio * 100));
+    const heat = cmpTileHeat(t.density_ratio);
     const tileEl = document.createElement("div");
-    tileEl.className = "cmp-tile mono" + (heat.isHot ? " warn" : "");
+    tileEl.className = "cmp-tile mono" + (heat.zone === "high" ? " warn" : "");
     tileEl.style.background = heat.fill;
     tileEl.style.borderColor = heat.border;
-    tileEl.textContent = `${pct.toFixed(0)}%`;
-    tileEl.title = `Tile (${t.col},${t.row}): ${pct.toFixed(1)}%`;
+    tileEl.textContent = `${pct.toFixed(1)}%`;
+    tileEl.title = `${cmpLayerLabel} Tile (${t.col},${t.row}): ${pct.toFixed(1)}%`;
     tileEl.addEventListener("mouseenter", () => {
       state.hoveredCmpTile = t;
       scheduleRender();
@@ -1141,9 +1442,82 @@ function renderStatsAndCmp() {
     });
     tileEl.addEventListener("click", () => {
       setViewMode("cmp");
-      flyToBBox(t.bbox, `CMP Tile (${t.col},${t.row}) ${pct.toFixed(1)}%`);
+      flyToBBox(t.bbox, `${cmpLayerLabel} (${t.col},${t.row}) ${pct.toFixed(1)}%`);
     });
     els.cmpMinimap.appendChild(tileEl);
+  }
+}
+
+function renderNetsAndMos() {
+  const nl = state.netlist || { net_count: 0, nets: [] };
+  const mos = state.mos || { gate_count: 0, pmos_count: 0, nmos_count: 0, gates: [] };
+
+  els.tabNetsBadge.textContent = `${nl.net_count}`;
+  els.mosOverlayCnt.textContent = `${mos.gate_count}`;
+  els.netsKpiStrip.innerHTML = `
+    <div class="kpi-cell">
+      <div class="kpi-label">提取电气网络</div>
+      <div class="kpi-val mono">${nl.net_count}</div>
+    </div>
+    <div class="kpi-cell">
+      <div class="kpi-label">MOS 沟道 (P / N)</div>
+      <div class="kpi-val mono">${mos.gate_count} (${mos.pmos_count}P / ${mos.nmos_count}N)</div>
+    </div>
+  `;
+
+  els.netList.innerHTML = "";
+  if (!nl.nets.length) {
+    els.netList.innerHTML = `<div class="muted-val" style="padding:8px">当前单元无提取导电网络</div>`;
+  } else {
+    for (const net of nl.nets) {
+      const row = document.createElement("div");
+      row.className = "net-row" + (state.tracedNetId === net.id ? " active" : "");
+      const dots = net.layers
+        .map(([l, dt]) => `<span class="net-dot" title="L${l}:${dt}" style="background:${getLayerMeta(l, dt).color}"></span>`)
+        .join("");
+      const layerNames = net.layers.map(([l]) => `L${l}`).join("·");
+      row.innerHTML = `
+        <div class="net-head">
+          <span class="net-name mono">${net.name}</span>
+          <span class="net-vias mono">${net.poly_indices.length} 图形 · ${net.via_count} 过孔</span>
+        </div>
+        <div class="net-meta">
+          <span class="net-dots">${dots}</span>
+          <span class="net-layers-txt mono">${layerNames}</span>
+        </div>
+      `;
+      row.addEventListener("click", () => {
+        setTracedNet(state.tracedNetId === net.id ? -1 : net.id);
+      });
+      els.netList.appendChild(row);
+    }
+  }
+
+  els.mosList.innerHTML = "";
+  if (!mos.gates.length) {
+    els.mosList.innerHTML = `<div class="muted-val" style="padding:8px">当前单元无 Active ∩ Poly 沟道</div>`;
+  } else {
+    const uu = state.lib ? state.lib.user_unit_per_dbu : 0.001;
+    for (const g of mos.gates) {
+      const row = document.createElement("div");
+      row.className = "mos-row";
+      const kindCls = g.kind.toLowerCase();
+      row.innerHTML = `
+        <div class="mos-head">
+          <span class="mos-kind ${kindCls} mono">${g.kind} #${g.id + 1}</span>
+          <span class="mos-wl mono">W/L = ${g.w_over_l.toFixed(2)} (${Math.round(g.width_dbu)}/${Math.round(g.length_dbu)} DBU)</span>
+        </div>
+        <div class="net-meta">
+          <span class="muted-val mono">W=${formatPhysical(g.width_dbu)} · L=${formatPhysical(g.length_dbu)}</span>
+          <span class="muted-val mono">${(g.area_dbu2 * uu * uu).toFixed(3)} µm²</span>
+        </div>
+      `;
+      row.addEventListener("click", () => {
+        setMosOverlay(true);
+        flyToBBox(g.bbox, `${g.kind} #${g.id + 1} W/L=${g.w_over_l.toFixed(2)}`);
+      });
+      els.mosList.appendChild(row);
+    }
   }
 }
 
@@ -1172,6 +1546,7 @@ function renderAuditAndDrc() {
       key: `drc:${i}`,
       cat: "drc",
       tag: `DRC · ${v.rule_name}`,
+      ruleName: v.rule_name,
       loc: `L${v.layer}:D${v.datatype} · ${Math.round(v.measured_dbu)}/${v.threshold_dbu} DBU`,
       msg: v.message,
       bbox: v.bbox,
@@ -1183,6 +1558,7 @@ function renderAuditAndDrc() {
       key: `aud:${i}`,
       cat: iss.severity === "error" ? "error" : "warning",
       tag: `${iss.code}`,
+      ruleName: iss.code,
       loc: `${iss.cell_name || "STREAM"} · rec#${iss.record_index} @0x${iss.byte_offset.toString(16).toUpperCase()}`,
       msg: iss.message,
       bbox: null,
@@ -1192,6 +1568,16 @@ function renderAuditAndDrc() {
 
   const filtered = unified.filter((u) => state.issueFilter === "all" || u.cat === state.issueFilter);
   els.issuesList.innerHTML = "";
+  if (totalIssues === 0) {
+    const cleanCard = document.createElement("div");
+    cleanCard.className = "clean-tapeout-card";
+    cleanCard.innerHTML = `
+      <div class="clean-tapeout-title">✓ DRC / 审计全通过（Tapeout Clean）</div>
+      <div class="clean-tapeout-sub mono">0 流片格式错误 · 0 警告 · ${drc.rules_checked}/13 工艺规则 0 违规</div>
+    `;
+    els.issuesList.appendChild(cleanCard);
+    return;
+  }
   if (!filtered.length) {
     const empty = document.createElement("div");
     empty.className = "status-banner pass";
@@ -1209,14 +1595,19 @@ function renderAuditAndDrc() {
         <span class="issue-loc mono">${item.loc}</span>
       </div>
       <div class="issue-msg">${item.msg}</div>
-      ${item.bbox ? `<div class="issue-fly mono">点击定位到违规定位框 ↗</div>` : ""}
+      ${item.bbox ? `<div class="issue-fly mono">点击定位到上下文视野 ↗</div>` : ""}
     `;
     if (item.bbox || item.cellName) {
       card.addEventListener("click", () => {
         state.selectedIssueKey = item.key;
         renderAuditAndDrc();
         if (item.bbox) {
-          flyToBBox(item.bbox, item.label);
+          flyToBBox(item.bbox, item.label, {
+            bbox: item.bbox,
+            ruleName: item.ruleName,
+            loc: item.loc,
+            msg: item.msg,
+          });
         } else if (item.cellName && state.lib) {
           const ci = state.lib.cells.findIndex((c) => c.name === item.cellName);
           if (ci >= 0) selectCell(ci);
@@ -1289,13 +1680,22 @@ function selectCell(idx) {
   state.selectedCellIdx = idx;
   state.selectedPolyIdx = -1;
   state.highlightBBox = null;
+  state.drcFocus = null;
+  state.tracedNetId = -1;
+  state.tracedPolySet = new Set();
   els.polyCard.classList.add("hidden");
+  els.drcFloatBar.classList.add("hidden");
+  els.tracePill.classList.add("hidden");
 
   const t0 = performance.now();
   state.flatData = state.engine.callJson(2, state.rawGds, idx, -1, 1);
   state.density = state.engine.callJson(7, state.rawGds, idx, 4, 4).density;
+  state.cmpLayer = state.density && state.density.cmp_layer ? state.density.cmp_layer : null;
   const drcRes = state.engine.callJson(8, state.rawGds, idx, -1, 0);
   state.drc = drcRes.ok ? drcRes.drc : { cell_name: "", rules_checked: 0, violation_count: 0, violations: [] };
+  const connRes = state.engine.callJson(12, state.rawGds, idx, -1, 0);
+  state.netlist = connRes.ok ? connRes.netlist : { cell_name: "", net_count: 0, nets: [], poly_to_net: [] };
+  state.mos = connRes.ok ? connRes.mos : { cell_name: "", gate_count: 0, pmos_count: 0, nmos_count: 0, gates: [] };
   const dt = performance.now() - t0;
   state.lastTimingMs = dt;
 
@@ -1307,6 +1707,7 @@ function selectCell(idx) {
   renderLayers();
   renderCells();
   renderStatsAndCmp();
+  renderNetsAndMos();
   renderAuditAndDrc();
   fitToView(false);
 }
@@ -1319,19 +1720,26 @@ function loadGdsBytes(bytes) {
   state.rulers = [];
   state.rulerDraft = null;
   state.selectedIssueKey = null;
+  state.drcFocus = null;
+  state.tracedNetId = -1;
+  state.tracedPolySet = new Set();
+  els.drcFloatBar.classList.add("hidden");
+  els.tracePill.classList.add("hidden");
   updateRulerPill();
 
   const decoded = state.engine.callJson(1, bytes, 5, -1, 0);
   if (!decoded.ok) {
-    // Malformed stream fallback: run audit + binary inspector safely
     const aud = state.engine.callJson(6, bytes, 5, -1, 0).audit;
     state.lib = { name: "CORRUPT_STREAM", user_unit_per_dbu: 0.001, meters_per_dbu: 1e-9, top_cells: [], dag: { edges: [], cycles: [], dangling_refs: [] }, cells: [], audit: aud };
     state.flatData = { bbox: null, polygons: [], texts: [] };
-    state.density = { chip_area_um2: 0, max_tile_density: 0, min_tile_density: 0, layers: [], tiles: [] };
+    state.density = { chip_area_um2: 0, cmp_layer: null, cmp_window_pass: false, max_tile_density: 0, min_tile_density: 0, layers: [], tiles: [] };
     state.drc = { rules_checked: 0, violation_count: 0, violations: [] };
+    state.netlist = { cell_name: "", net_count: 0, nets: [], poly_to_net: [] };
+    state.mos = { cell_name: "", gate_count: 0, pmos_count: 0, nmos_count: 0, gates: [] };
     renderLayers();
     renderCells();
     renderStatsAndCmp();
+    renderNetsAndMos();
     renderAuditAndDrc();
     loadRecordsPage(0);
     setRightTab("drc");
@@ -1347,13 +1755,13 @@ function loadGdsBytes(bytes) {
   state.lastTimingMs = performance.now() - t0;
   els.perfTiming.textContent = `${state.lastTimingMs.toFixed(1)} ms`;
   updateEngineBadge();
-  // Surface issues tab automatically if Defects sample or stream errors exist
   if (decoded.audit.error_count > 0 || decoded.audit.warning_count > 0) {
     setRightTab("drc");
   }
 }
 
 function loadBuiltInSample(sampleIdx) {
+  els.cursorCoords.textContent = "X: 0.000 µm  Y: 0.000 µm  (0, 0 DBU)";
   document.querySelectorAll("#sample-switch .seg-btn").forEach((b) => {
     b.classList.toggle("active", Number(b.dataset.sample) === sampleIdx);
   });
@@ -1375,6 +1783,7 @@ function setViewMode(mode) {
   state.viewMode = mode;
   document.querySelectorAll("[data-vmode]").forEach((b) => b.classList.toggle("active", b.dataset.vmode === mode));
   els.stackControls.classList.toggle("hidden", mode !== "25d");
+  els.cmpControls.classList.toggle("hidden", mode !== "cmp");
   if (mode === "25d" && prev !== "25d") {
     state.anim = { type: "25d", t0: performance.now(), dur: 360, from: 0, to: 1 };
     els.polyCard.classList.add("hidden");
@@ -1436,12 +1845,10 @@ function makeFramedPayload(optsObj) {
 
 // Event Wiring
 function wireEvents() {
-  // Samples
   document.querySelectorAll("#sample-switch .seg-btn").forEach((b) => {
     b.addEventListener("click", () => loadBuiltInSample(Number(b.dataset.sample)));
   });
 
-  // View modes & tools
   document.querySelectorAll("[data-vmode]").forEach((b) => {
     b.addEventListener("click", () => setViewMode(b.dataset.vmode));
   });
@@ -1455,7 +1862,6 @@ function wireEvents() {
     scheduleRender();
   });
 
-  // Theme switch
   els.btnTheme.addEventListener("click", () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     els.root.dataset.theme = state.theme;
@@ -1465,7 +1871,6 @@ function wireEvents() {
     scheduleRender();
   });
 
-  // Layer actions & opacity
   document.getElementById("btn-layers-all").addEventListener("click", () => {
     state.hiddenLayers.clear();
     renderLayers();
@@ -1479,7 +1884,7 @@ function wireEvents() {
     scheduleRender();
   });
   document.getElementById("btn-layers-solo").addEventListener("click", () => {
-    if (!state.density) return;
+    if (!state.density || !state.density.layers.length) return;
     let target = state.activeLayerKey;
     if (!target) {
       const visible = state.density.layers.find((l) => !state.hiddenLayers.has(layerKey(l.layer, l.datatype)));
@@ -1502,19 +1907,49 @@ function wireEvents() {
     scheduleRender();
   });
 
-  // 2.5D controls
+  // Derived MOS Channel toggle
+  els.cbMosOverlay.addEventListener("click", (e) => e.stopPropagation());
+  els.cbMosOverlay.addEventListener("change", () => setMosOverlay(els.cbMosOverlay.checked));
+  els.mosLayerToggle.addEventListener("click", () => setMosOverlay(!state.showMosOverlay));
+  els.btnToggleMosPanel.addEventListener("click", () => setMosOverlay(!state.showMosOverlay));
+
+  // Single-layer CMP target selectors
+  for (const sel of [els.cmpLayerSelect, els.cmpLayerSelectFloat]) {
+    sel.addEventListener("change", () => {
+      if (!sel.value) return;
+      const [lStr, dStr] = sel.value.split(":");
+      switchCmpLayer(Number(lStr), Number(dStr));
+    });
+  }
+
+  // 2.5D controls & presets
   els.zExplodeSlider.addEventListener("input", () => {
     state.zExplode = Number(els.zExplodeSlider.value) / 100;
     els.zExplodeVal.textContent = `${state.zExplode.toFixed(2)}×`;
     scheduleRender();
   });
-  document.getElementById("btn-reset-25d").addEventListener("click", () => {
-    state.cam3d.yaw = -0.64;
-    state.cam3d.pitch = 0.62;
-    state.cam3d.panX = 0;
-    state.cam3d.panY = 0;
-    scheduleRender();
+  document.querySelectorAll(".preset-25d").forEach((b) => {
+    b.addEventListener("click", () => {
+      const p = PRESETS_25D[b.dataset.preset] || PRESETS_25D.iso;
+      state.cam3d.yaw = p.yaw;
+      state.cam3d.pitch = p.pitch;
+      state.cam3d.panX = 0;
+      state.cam3d.panY = 0;
+      document.querySelectorAll(".preset-25d").forEach((x) => x.classList.toggle("active", x === b));
+      scheduleRender();
+    });
   });
+
+  // Net trace clear & poly card trace button
+  document.getElementById("btn-clear-trace").addEventListener("click", () => setTracedNet(-1));
+  document.getElementById("btn-clear-trace-panel").addEventListener("click", () => setTracedNet(-1));
+  document.getElementById("btn-trace-poly-net").addEventListener("click", () => {
+    if (state.selectedPolyIdx >= 0 && state.netlist && state.netlist.poly_to_net) {
+      const nid = state.netlist.poly_to_net[state.selectedPolyIdx];
+      if (nid >= 0) setTracedNet(state.tracedNetId === nid ? -1 : nid);
+    }
+  });
+  document.getElementById("btn-close-drc-bar").addEventListener("click", clearDrcHighlight);
 
   // Tabs & Issue filters & Record pagination
   document.querySelectorAll(".tab-btn").forEach((b) => {
@@ -1535,7 +1970,6 @@ function wireEvents() {
     if (next < state.recordsPage.total_records) loadRecordsPage(next);
   });
 
-  // Polygon card & rulers clear
   document.getElementById("btn-close-poly").addEventListener("click", () => showPolygonCard(-1));
   document.getElementById("btn-clear-rulers").addEventListener("click", () => {
     state.rulers = [];
@@ -1560,7 +1994,7 @@ function wireEvents() {
     if (res.status === 0) triggerDownload(new Blob([res.out], { type: "image/svg+xml" }), `${cellName}.svg`);
   });
   document.getElementById("btn-export-json").addEventListener("click", () => {
-    const report = { library: state.lib ? state.lib.name : "", audit: state.lib ? state.lib.audit : null, drc: state.drc, density: state.density };
+    const report = { library: state.lib ? state.lib.name : "", audit: state.lib ? state.lib.audit : null, drc: state.drc, density: state.density, netlist: state.netlist, mos: state.mos };
     triggerDownload(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }), `${state.lib ? state.lib.name : "report"}_audit_drc.json`);
   });
 
@@ -1582,7 +2016,7 @@ function wireEvents() {
     if (f) loadGdsBytes(new Uint8Array(await f.arrayBuffer()));
   });
 
-  // Canvas interactions (Pan, Zoom, Rotate 2.5D, Ruler snap, Click polygon)
+  // Canvas interactions
   els.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   els.canvas.addEventListener("mousedown", (e) => {
     const rect = els.canvas.getBoundingClientRect();
@@ -1687,16 +2121,23 @@ function wireEvents() {
 
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT") return;
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
     const k = e.key.toLowerCase();
     if (k === "v") setTool("select");
     else if (k === "r") setTool("ruler");
     else if (k === "f") fitToView(true);
-    else if (k === "escape") {
+    else if (k === "n") {
+      if (state.selectedPolyIdx >= 0 && state.netlist && state.netlist.poly_to_net) {
+        const nid = state.netlist.poly_to_net[state.selectedPolyIdx];
+        if (nid >= 0) setTracedNet(state.tracedNetId === nid ? -1 : nid);
+      }
+    } else if (k === "escape") {
       state.rulerDraft = null;
       state.rulers = [];
       updateRulerPill();
       showPolygonCard(-1);
+      setTracedNet(-1);
+      clearDrcHighlight();
       scheduleRender();
     }
   });

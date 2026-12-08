@@ -188,6 +188,19 @@ fn write_density_json(sb : StringBuilder, rep : @gdsii.DensityReport) -> Unit {
   write_bbox_json(sb, rep.chip_bbox)
   sb.write_string(",\"chip_area_um2\":")
   sb.write_string(rep.chip_area_um2.to_string())
+  sb.write_string(",\"cmp_layer\":")
+  match rep.cmp_layer {
+    None => sb.write_string("null")
+    Some(pair) => {
+      sb.write_char('[')
+      sb.write_string(pair.0.to_string())
+      sb.write_char(',')
+      sb.write_string(pair.1.to_string())
+      sb.write_char(']')
+    }
+  }
+  sb.write_string(",\"cmp_window_pass\":")
+  sb.write_string(if rep.cmp_window_pass { "true" } else { "false" })
   sb.write_string(",\"max_tile_density\":")
   sb.write_string(rep.max_tile_density.to_string())
   sb.write_string(",\"min_tile_density\":")
@@ -1150,6 +1163,118 @@ fn build_flat_svg(
 }
 
 ///|
+fn write_netlist_json(sb : StringBuilder, nl : @gdsii.NetlistReport) -> Unit {
+  sb.write_string("{\"cell_name\":")
+  write_json_str(sb, nl.cell_name)
+  sb.write_string(",\"net_count\":")
+  sb.write_string(nl.net_count.to_string())
+  sb.write_string(",\"poly_to_net\":[")
+  for i, nid in nl.poly_to_net {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string(nid.to_string())
+  }
+  sb.write_string("],\"nets\":[")
+  for i, net in nl.nets {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string("{\"id\":")
+    sb.write_string(net.id.to_string())
+    sb.write_string(",\"name\":")
+    write_json_str(sb, net.name)
+    sb.write_string(",\"labels\":[")
+    for j, lbl in net.labels {
+      if j > 0 {
+        sb.write_char(',')
+      }
+      write_json_str(sb, lbl)
+    }
+    sb.write_string("],\"poly_indices\":[")
+    for j, pidx in net.poly_indices {
+      if j > 0 {
+        sb.write_char(',')
+      }
+      sb.write_string(pidx.to_string())
+    }
+    sb.write_string("],\"layers\":[")
+    for j, pair in net.layers {
+      if j > 0 {
+        sb.write_char(',')
+      }
+      sb.write_char('[')
+      sb.write_string(pair.0.to_string())
+      sb.write_char(',')
+      sb.write_string(pair.1.to_string())
+      sb.write_char(']')
+    }
+    sb.write_string("],\"via_count\":")
+    sb.write_string(net.via_count.to_string())
+    sb.write_string(",\"bbox\":")
+    write_bbox_json(sb, Some(net.bbox))
+    sb.write_char('}')
+  }
+  sb.write_string("]}")
+}
+
+///|
+fn write_mos_json(sb : StringBuilder, mos : @gdsii.MosReport) -> Unit {
+  sb.write_string("{\"cell_name\":")
+  write_json_str(sb, mos.cell_name)
+  sb.write_string(",\"gate_count\":")
+  sb.write_string(mos.gate_count.to_string())
+  sb.write_string(",\"pmos_count\":")
+  sb.write_string(mos.pmos_count.to_string())
+  sb.write_string(",\"nmos_count\":")
+  sb.write_string(mos.nmos_count.to_string())
+  sb.write_string(",\"gates\":[")
+  for i, g in mos.gates {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string("{\"id\":")
+    sb.write_string(g.id.to_string())
+    sb.write_string(",\"kind\":")
+    write_json_str(sb, g.kind)
+    sb.write_string(",\"width_dbu\":")
+    sb.write_string(g.width_dbu.to_string())
+    sb.write_string(",\"length_dbu\":")
+    sb.write_string(g.length_dbu.to_string())
+    sb.write_string(",\"w_over_l\":")
+    sb.write_string(g.w_over_l.to_string())
+    sb.write_string(",\"area_dbu2\":")
+    sb.write_string(g.area_dbu2.to_string())
+    sb.write_string(",\"bbox\":")
+    write_bbox_json(sb, Some(g.bbox))
+    sb.write_string(",\"points\":")
+    write_points_f_json(sb, g.points)
+    sb.write_char('}')
+  }
+  sb.write_string("]}")
+}
+
+///|
+fn parse_poly_list_json(
+  obj : Map[String, Json],
+  key : String,
+) -> Array[Array[@gdsii.Point]] {
+  let out : Array[Array[@gdsii.Point]] = []
+  if obj.get(key) is Some(Array(polys)) {
+    for poly_j in polys {
+      if poly_j is Array(pts_j) {
+        let pts : Array[@gdsii.Point] = []
+        for p_j in pts_j {
+          pts.push(parse_point_json(p_j))
+        }
+        out.push(pts)
+      }
+    }
+  }
+  out
+}
+
+///|
 fn err_json(msg : String) -> Int32 {
   let sb = StringBuilder::StringBuilder()
   sb.write_string("{\"ok\":false,\"error\":")
@@ -1162,7 +1287,7 @@ fn err_json(msg : String) -> Int32 {
 ///|
 /// Dispatches commands from the host (JS / Wasm-GC Node / Browser):
 /// - `cmd == 1`: decode `.gds` in `in_bytes` -> JSON summary + cells + DAG + audit
-/// - `cmd == 2`: flatten cell `arg0` (max_depth=`arg1`, allow_dangling=`arg2 != 0`) -> JSON
+/// - `cmd == 2`: flatten cell `arg0` (max_depth=`arg1`, allow_dangling/break_cycles=`arg2 != 0`) -> JSON
 /// - `cmd == 3`: encode JSON library in `in_bytes` -> raw `.gds` bytes
 /// - `cmd == 4`: generate built-in IC sample (`arg0` = 0: NAND2, 1: SRAM4x4, 2: Defects, 3: RingOsc) -> `.gds`
 /// - `cmd == 5`: re-export filtered/flattened `.gds` (`[4B json_len][json][gds_bytes]`) -> `.gds`
@@ -1171,6 +1296,9 @@ fn err_json(msg : String) -> Int32 {
 /// - `cmd == 8`: `check_drc` for cell index `arg0` -> JSON `DrcReport`
 /// - `cmd == 9`: `inspect_records(in_bytes, offset=arg0, limit=arg1)` + `UNITS` `Real8Inspect` -> JSON
 /// - `cmd == 10`: vector `.svg` mask export (`[4B json_len][json][gds_bytes]`) -> UTF-8 SVG bytes
+/// - `cmd == 11`: single-layer CMP density for cell index `arg0`, layer `arg1`, datatype `arg2` -> JSON
+/// - `cmd == 12`: connectivity `extract_nets` + `extract_mos_gates` for cell index `arg0` -> JSON
+/// - `cmd == 13`: direct orthogonal boolean RPC (`{"op","a","b"}`) -> JSON polygons + area + bbox
 pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
   let raw = Bytes::from_array(in_bytes)
   match cmd {
@@ -1208,6 +1336,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
           let opts = @gdsii.FlattenOptions::new(
             max_depth=arg1,
             allow_dangling=arg2 != 0,
+            break_cycles=arg2 != 0,
           )
           let flat_res : Result[@gdsii.FlattenedCell, @gdsii.GdsError] = Ok(
             @gdsii.flatten_cell(lib, cname, options=opts),
@@ -1343,7 +1472,14 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
           let tc = if arg1 > 0 { arg1 } else { 4 }
           let tr = if arg2 > 0 { arg2 } else { 4 }
           let den_res : Result[@gdsii.DensityReport, @gdsii.GdsError] = Ok(
-            @gdsii.analyze_density(lib, cname, tile_cols=tc, tile_rows=tr),
+            @gdsii.analyze_density(
+              lib,
+              cname,
+              tile_cols=tc,
+              tile_rows=tr,
+              allow_dangling=true,
+              break_cycles=true,
+            ),
           ) catch {
             e => Err(e)
           }
@@ -1453,6 +1589,145 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
           }
         }
       }
+    11 => {
+      let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+        @gdsii.decode_bytes(raw),
+      ) catch {
+        e => Err(e)
+      }
+      match lib_res {
+        Err(e) => err_json(e.to_string())
+        Ok(lib) => {
+          if arg0 < 0 || arg0 >= lib.cells.length() {
+            return err_json("Invalid cell index")
+          }
+          let cname = lib.cells[arg0].name
+          let target = if arg1 >= 0 { Some((arg1, if arg2 >= 0 { arg2 } else { 0 })) } else { None }
+          let den_res : Result[@gdsii.DensityReport, @gdsii.GdsError] = Ok(
+            @gdsii.analyze_density(
+              lib,
+              cname,
+              tile_cols=4,
+              tile_rows=4,
+              cmp_layer=target,
+              allow_dangling=true,
+              break_cycles=true,
+            ),
+          ) catch {
+            e => Err(e)
+          }
+          match den_res {
+            Err(e) => err_json(e.to_string())
+            Ok(den) => {
+              let sb = StringBuilder::StringBuilder(capacity=2048)
+              sb.write_string("{\"ok\":true,\"density\":")
+              write_density_json(sb, den)
+              sb.write_char('}')
+              set_out_str(sb.to_string())
+              0
+            }
+          }
+        }
+      }
+    }
+    12 => {
+      let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+        @gdsii.decode_bytes(raw),
+      ) catch {
+        e => Err(e)
+      }
+      match lib_res {
+        Err(e) => err_json(e.to_string())
+        Ok(lib) => {
+          if arg0 < 0 || arg0 >= lib.cells.length() {
+            return err_json("Invalid cell index")
+          }
+          let cname = lib.cells[arg0].name
+          let nl_res : Result[@gdsii.NetlistReport, @gdsii.GdsError] = Ok(
+            @gdsii.extract_nets(lib, cname),
+          ) catch {
+            e => Err(e)
+          }
+          let mos_res : Result[@gdsii.MosReport, @gdsii.GdsError] = Ok(
+            @gdsii.extract_mos_gates(lib, cname),
+          ) catch {
+            e => Err(e)
+          }
+          match (nl_res, mos_res) {
+            (Ok(nl), Ok(mos)) => {
+              let sb = StringBuilder::StringBuilder(capacity=4096)
+              sb.write_string("{\"ok\":true,\"netlist\":")
+              write_netlist_json(sb, nl)
+              sb.write_string(",\"mos\":")
+              write_mos_json(sb, mos)
+              sb.write_char('}')
+              set_out_str(sb.to_string())
+              0
+            }
+            (Err(e), _) => err_json(e.to_string())
+            (_, Err(e)) => err_json(e.to_string())
+          }
+        }
+      }
+    }
+    13 => {
+      let txt = @utf8.decode_lossy(raw[:])
+      let parsed : Result[Json, Error] = Ok(@json.parse(txt)) catch {
+        e => Err(e)
+      }
+      match parsed {
+        Ok(Object(obj)) => {
+          let op = json_str_or(obj, "op", "or")
+          let a = parse_poly_list_json(obj, "a")
+          let b = parse_poly_list_json(obj, "b")
+          let res : Result[Array[Array[@gdsii.Point]], @gdsii.GdsError] = Ok(
+            match op {
+              "or" => @gdsii.boolean_or(a, b)
+              "and" => @gdsii.boolean_and(a, b)
+              "sub" | "not" => @gdsii.boolean_sub(a, b)
+              "xor" => @gdsii.boolean_xor(a, b)
+              "union" => @gdsii.union_layer(a)
+              _ => raise @gdsii.InvalidGeometry("Unknown boolean op: " + op)
+            },
+          ) catch {
+            e => Err(e)
+          }
+          match res {
+            Err(e) => err_json(e.to_string())
+            Ok(polys) => {
+              let mut total_area = 0.0
+              let mut bb : @gdsii.BBox? = None
+              let sb = StringBuilder::StringBuilder(capacity=1024)
+              sb.write_string("{\"ok\":true,\"polygons\":[")
+              for i, poly in polys {
+                if i > 0 {
+                  sb.write_char(',')
+                }
+                write_points_json(sb, poly)
+                let pts_f = poly.map(fn(p) {
+                  @gdsii.PointF::new(p.x.to_double(), p.y.to_double())
+                })
+                total_area = total_area + @gdsii.polygon_area(pts_f)
+                if @gdsii.BBox::from_points(pts_f) is Some(pb) {
+                  bb = match bb {
+                    None => Some(pb)
+                    Some(prev) => Some(prev.union(pb))
+                  }
+                }
+              }
+              sb.write_string("],\"total_area_dbu2\":")
+              sb.write_string(total_area.to_string())
+              sb.write_string(",\"bbox\":")
+              write_bbox_json(sb, bb)
+              sb.write_char('}')
+              set_out_str(sb.to_string())
+              0
+            }
+          }
+        }
+        _ => err_json("Invalid JSON boolean request")
+      }
+    }
     _ => err_json("Unknown bridge command " + cmd.to_string())
   }
 }

@@ -23,28 +23,28 @@
 
     <div class="tb-sep"></div>
 
-    <div class="tb-group tb-mid-group" role="group" aria-label="Built-in IC Macros">
+    <div class="tb-group tb-samples" role="group" aria-label="Built-in IC Macros">
       <div class="segmented" id="sample-switch">
         <button class="seg-btn active" data-sample="3" title="5-Stage CMOS Ring Oscillator (DRC Clean)">Ring Osc</button>
-        <button class="seg-btn" data-sample="1" title="Hierarchical 4x4 SRAM Macro">4×4 SRAM</button>
-        <button class="seg-btn" data-sample="0" title="CMOS NAND2 Standard Cell">NAND2</button>
-        <button class="seg-btn" data-sample="2" title="Tapeout Defects Audit Sample">Defects</button>
+        <button class="seg-btn" data-sample="1" title="Hierarchical 4x4 SRAM Macro (DRC Clean)"><span class="lbl-full">4×4 </span>SRAM</button>
+        <button class="seg-btn" data-sample="0" title="CMOS NAND2 Standard Cell (DRC Clean)">NAND2</button>
+        <button class="seg-btn" data-sample="2" title="Tapeout &amp; DRC Defect Sample">Defects</button>
       </div>
-      <label class="btn btn-outline" for="file-input" title="Load Local GDSII Stream">打开 .gds</label>
+      <label class="btn btn-outline tb-open-desk" for="file-input" title="Load Local GDSII Stream">打开 .gds</label>
       <input id="file-input" type="file" accept=".gds,.gds2,.sf" hidden />
     </div>
 
     <div class="tb-sep"></div>
 
-    <div class="tb-group tb-mid-group">
+    <div class="tb-group tb-tools">
       <div class="segmented" role="group" aria-label="Viewport Mode">
-        <button id="btn-view-2d" class="seg-btn active" data-vmode="2d">2D 版图</button>
-        <button id="btn-view-25d" class="seg-btn" data-vmode="25d">2.5D 工艺层叠</button>
-        <button id="btn-view-cmp" class="seg-btn" data-vmode="cmp">CMP 热力图</button>
+        <button id="btn-view-2d" class="seg-btn active" data-vmode="2d"><span class="lbl-full">2D 版图</span><span class="lbl-short">2D</span></button>
+        <button id="btn-view-25d" class="seg-btn" data-vmode="25d"><span class="lbl-full">2.5D 层叠</span><span class="lbl-short">2.5D</span></button>
+        <button id="btn-view-cmp" class="seg-btn" data-vmode="cmp"><span class="lbl-full">CMP 热力图</span><span class="lbl-short">CMP</span></button>
       </div>
       <div class="segmented" role="group" aria-label="CAD Tools">
-        <button id="btn-tool-select" class="seg-btn active" title="选择与平移 (V)">选择 <kbd>V</kbd></button>
-        <button id="btn-tool-ruler" class="seg-btn" title="微米标尺测量 (R)">标尺 <kbd>R</kbd></button>
+        <button id="btn-tool-select" class="seg-btn active" title="选择与平移 (V)"><span class="lbl-full">选择</span><span class="lbl-short">选</span> <kbd>V</kbd></button>
+        <button id="btn-tool-ruler" class="seg-btn" title="微米标尺测量 (R)"><span class="lbl-full">标尺</span><span class="lbl-short">尺</span> <kbd>R</kbd></button>
       </div>
       <button id="btn-fit" class="btn btn-outline" title="适应全图 (F)">全图 <kbd>F</kbd></button>
       <button id="btn-hier-toggle" class="btn btn-outline" title="切换展平/顶层实例边框">展平</button>
@@ -53,13 +53,14 @@
     <div class="tb-spacer"></div>
 
     <div class="tb-group tb-right-group">
+      <label class="btn btn-outline mobile-only" for="file-input" title="Load Local GDSII Stream">打开</label>
       <div class="export-group" role="group" aria-label="Exports">
         <button id="btn-export-gds" class="btn btn-outline" title="导出过滤/展平后的二进制 .gds">.gds</button>
         <button id="btn-export-svg" class="btn btn-outline" title="由 MoonBit 引擎导出矢量 SVG 掩模">.svg</button>
         <button id="btn-export-json" class="btn btn-outline" title="导出流片合规与 DRC 报告 JSON">JSON</button>
       </div>
       <button id="btn-theme" class="btn btn-outline" title="切换 Photomask Obsidian / Cleanroom Paper 主题">纸白</button>
-      <button id="btn-drawer-right" class="btn btn-icon mobile-only" title="统计、DRC 与二进制">检查</button>
+      <button id="btn-drawer-right" class="btn btn-icon mobile-only" title="统计、网络、DRC 与二进制">检查</button>
       <span id="engine-badge" class="engine-badge loading mono">Loading...</span>
     </div>
   </header>
@@ -79,6 +80,15 @@
           <span class="op-label">填充透明</span>
           <input id="fill-opacity" type="range" min="15" max="85" value="38" />
           <span id="fill-opacity-val" class="op-val mono">38%</span>
+        </div>
+        <div id="mos-layer-toggle" class="layer-row derived-row" title="叠加显示 Active ∩ Poly 衍生 MOS 晶体管沟道">
+          <input id="cb-mos-overlay" type="checkbox" />
+          <span class="derived-swatch" aria-hidden="true"></span>
+          <div class="layer-meta">
+            <span class="layer-name">[DERIVED] MOS 沟道</span>
+            <span class="layer-ld mono">Active ∩ Poly</span>
+          </div>
+          <span id="mos-overlay-cnt" class="layer-cnt mono">0</span>
         </div>
         <div id="layer-list" class="scroll-area"></div>
       </section>
@@ -100,13 +110,33 @@
         <input id="z-explode-slider" type="range" min="40" max="240" value="125" />
         <span id="z-explode-val" class="mono fb-val">1.25×</span>
         <span class="fb-sep"></span>
-        <button id="btn-reset-25d" class="tiny-btn">重置视角</button>
+        <button class="tiny-btn preset-25d active" data-preset="iso">等轴测</button>
+        <button class="tiny-btn preset-25d" data-preset="side">侧剖面</button>
+        <button class="tiny-btn preset-25d" data-preset="top">俯视</button>
         <span class="fb-hint">左键旋转 · 滚轮缩放 · Shift平移</span>
       </div>
 
-      <div id="ruler-pill" class="floating-pill hidden">
-        <span id="ruler-count-txt" class="mono">标尺 ×1</span>
-        <button id="btn-clear-rulers" class="tiny-btn">清空 Esc</button>
+      <div id="cmp-controls" class="floating-bar hidden">
+        <span class="fb-title">单层 CMP 密度</span>
+        <select id="cmp-layer-select-float" class="cmp-select mono" aria-label="CMP Target Layer"></select>
+        <span id="cmp-window-badge-float" class="pill mono">0.0%–0.0%</span>
+      </div>
+
+      <div id="drc-float-bar" class="floating-bar drc-bar hidden">
+        <span id="drc-float-tag" class="drc-tag mono">DRC</span>
+        <span id="drc-float-msg" class="drc-msg mono"></span>
+        <button id="btn-close-drc-bar" class="tiny-btn" title="清除定位 (Esc)">×</button>
+      </div>
+
+      <div class="floating-pills-col">
+        <div id="trace-pill" class="floating-pill trace-pill hidden">
+          <span id="trace-pill-txt" class="mono">Net Trace</span>
+          <button id="btn-clear-trace" class="tiny-btn">清除 Esc</button>
+        </div>
+        <div id="ruler-pill" class="floating-pill hidden">
+          <span id="ruler-count-txt" class="mono">标尺 ×1</span>
+          <button id="btn-clear-rulers" class="tiny-btn">清空 Esc</button>
+        </div>
       </div>
 
       <div id="poly-card" class="inspector-card hidden">
@@ -115,6 +145,10 @@
           <button id="btn-close-poly" class="tiny-btn">×</button>
         </div>
         <div id="ic-body" class="ic-grid mono"></div>
+        <div id="ic-actions" class="ic-actions hidden">
+          <button id="btn-trace-poly-net" class="tiny-btn active">追踪同网 <kbd>N</kbd></button>
+          <span id="ic-net-name" class="mono muted-val"></span>
+        </div>
       </div>
 
       <div id="drop-overlay" class="drop-overlay hidden">
@@ -132,7 +166,7 @@
         </div>
         <div class="hud-right">
           <span id="viewport-meta" class="hud-meta">Ready</span>
-          <span class="hud-sep"></span>
+          <span class="hud-sep hud-meta-sep"></span>
           <span id="perf-timing" class="hud-timing">0.0 ms</span>
         </div>
       </footer>
@@ -140,25 +174,46 @@
 
     <aside id="dock-right" class="dock dock-right">
       <nav class="tab-bar" role="tablist">
-        <button class="tab-btn active" data-tab="stats" role="tab">统计与 CMP</button>
-        <button class="tab-btn" data-tab="drc" role="tab">
-          审计与 DRC <span id="tab-drc-badge" class="tab-badge mono">0</span>
+        <button class="tab-btn active" data-tab="stats" role="tab">统计/CMP</button>
+        <button class="tab-btn" data-tab="nets" role="tab">
+          网络/器件 <span id="tab-nets-badge" class="tab-badge mono">0</span>
         </button>
-        <button class="tab-btn" data-tab="binary" role="tab">二进制透视</button>
+        <button class="tab-btn" data-tab="drc" role="tab">
+          DRC/审计 <span id="tab-drc-badge" class="tab-badge mono">0</span>
+        </button>
+        <button class="tab-btn" data-tab="binary" role="tab">二进制</button>
       </nav>
 
       <div id="tab-stats" class="tab-panel active">
         <div id="kpi-strip" class="kpi-grid"></div>
         <div class="subhead">
-          <span>分图层面积与密度占比</span>
+          <span>分图层去重面积与占比</span>
           <span id="chip-area-pill" class="pill mono">0 µm²</span>
         </div>
         <div id="density-bars" class="scroll-area density-scroll"></div>
-        <div class="subhead">
-          <span>4×4 CMP 局部窗口密度</span>
+        <div class="subhead cmp-subhead">
+          <div class="cmp-title-wrap">
+            <span>4×4 单层 CMP</span>
+            <select id="cmp-layer-select" class="cmp-select mono" aria-label="Select CMP Layer"></select>
+          </div>
           <span id="cmp-window-range" class="mono muted-val">0% – 0%</span>
         </div>
+        <div id="cmp-window-bar" class="cmp-window-bar mono"></div>
         <div id="cmp-minimap" class="cmp-minimap"></div>
+      </div>
+
+      <div id="tab-nets" class="tab-panel">
+        <div id="nets-kpi-strip" class="kpi-grid"></div>
+        <div class="subhead">
+          <span>物理电气网络 (Net Trace)</span>
+          <button id="btn-clear-trace-panel" class="tiny-btn">清除高亮</button>
+        </div>
+        <div id="net-list" class="scroll-area net-scroll"></div>
+        <div class="subhead">
+          <span>MOS 沟道 (Active ∩ Poly)</span>
+          <button id="btn-toggle-mos-panel" class="tiny-btn">叠加显示</button>
+        </div>
+        <div id="mos-list" class="scroll-area mos-scroll"></div>
       </div>
 
       <div id="tab-drc" class="tab-panel">

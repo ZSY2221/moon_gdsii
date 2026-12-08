@@ -783,6 +783,373 @@ fn parse_library_from_json(j : Json) -> @gdsii.GdsLibrary raise @gdsii.GdsError 
 }
 
 ///|
+fn write_drc_json(sb : StringBuilder, rep : @gdsii.DrcReport) -> Unit {
+  sb.write_string("{\"cell_name\":")
+  write_json_str(sb, rep.cell_name)
+  sb.write_string(",\"rules_checked\":")
+  sb.write_string(rep.rules_checked.to_string())
+  sb.write_string(",\"violation_count\":")
+  sb.write_string(rep.violation_count.to_string())
+  sb.write_string(",\"violations\":[")
+  for i, v in rep.violations {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string("{\"rule_name\":")
+    write_json_str(sb, v.rule_name)
+    sb.write_string(",\"kind\":")
+    let kind_s = match v.kind {
+      MinWidth => "min_width"
+      MinSpacing => "min_spacing"
+      Enclosure => "enclosure"
+    }
+    write_json_str(sb, kind_s)
+    sb.write_string(",\"layer\":")
+    sb.write_string(v.layer.to_string())
+    sb.write_string(",\"datatype\":")
+    sb.write_string(v.datatype.to_string())
+    sb.write_string(",\"measured_dbu\":")
+    sb.write_string(v.measured_dbu.to_string())
+    sb.write_string(",\"threshold_dbu\":")
+    sb.write_string(v.threshold_dbu.to_string())
+    sb.write_string(",\"bbox\":")
+    write_bbox_json(sb, Some(v.bbox))
+    sb.write_string(",\"poly_indices\":[")
+    for j, pidx in v.poly_indices {
+      if j > 0 {
+        sb.write_char(',')
+      }
+      sb.write_string(pidx.to_string())
+    }
+    sb.write_string("],\"message\":")
+    write_json_str(sb, v.message)
+    sb.write_char('}')
+  }
+  sb.write_string("]}")
+}
+
+///|
+fn write_real8_inspect_json(
+  sb : StringBuilder,
+  info : @gdsii.Real8Inspect,
+) -> Unit {
+  sb.write_string("{\"hex\":")
+  write_json_str(sb, info.hex)
+  sb.write_string(",\"sign\":")
+  sb.write_string(info.sign.to_string())
+  sb.write_string(",\"exp_ibm\":")
+  sb.write_string(info.exp_ibm.to_string())
+  sb.write_string(",\"exp_unbiased\":")
+  sb.write_string(info.exp_unbiased.to_string())
+  sb.write_string(",\"mantissa_hex\":")
+  write_json_str(sb, info.mantissa_hex)
+  sb.write_string(",\"value\":")
+  sb.write_string(info.value.to_string())
+  sb.write_char('}')
+}
+
+///|
+fn write_units_real8_json(sb : StringBuilder, raw : Bytes) -> Unit {
+  let n = raw.length()
+  let mut pos = 0
+  let mut seen_endlib = false
+  while pos + 4 <= n {
+    let rec_len = (raw[pos].to_int() << 8) | raw[pos + 1].to_int()
+    if rec_len == 0 && seen_endlib {
+      pos = pos + 2
+      continue
+    }
+    if rec_len < 4 || rec_len % 2 != 0 || pos + rec_len > n {
+      break
+    }
+    let rt = raw[pos + 2].to_int()
+    let dt = raw[pos + 3].to_int()
+    if rt == 0x03 && dt == 0x05 && rec_len == 20 {
+      let r1 : Result[@gdsii.Real8Inspect, @gdsii.GdsError] = Ok(
+        @gdsii.inspect_real8_bytes(raw[pos + 4:pos + 12]),
+      ) catch {
+        e => Err(e)
+      }
+      let r2 : Result[@gdsii.Real8Inspect, @gdsii.GdsError] = Ok(
+        @gdsii.inspect_real8_bytes(raw[pos + 12:pos + 20]),
+      ) catch {
+        e => Err(e)
+      }
+      match (r1, r2) {
+        (Ok(u1), Ok(u2)) => {
+          sb.write_string("{\"byte_offset\":")
+          sb.write_string(pos.to_string())
+          sb.write_string(",\"user_unit\":")
+          write_real8_inspect_json(sb, u1)
+          sb.write_string(",\"meters_per_dbu\":")
+          write_real8_inspect_json(sb, u2)
+          sb.write_char('}')
+          return
+        }
+        _ => ()
+      }
+    }
+    if rt == 0x04 {
+      seen_endlib = true
+    }
+    pos = pos + rec_len
+  }
+  sb.write_string("null")
+}
+
+///|
+fn write_records_json(
+  sb : StringBuilder,
+  recs : Array[@gdsii.RecordSummary],
+) -> Unit {
+  sb.write_char('[')
+  for i, r in recs {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string("{\"index\":")
+    sb.write_string(r.index.to_string())
+    sb.write_string(",\"byte_offset\":")
+    sb.write_string(r.byte_offset.to_string())
+    sb.write_string(",\"byte_len\":")
+    sb.write_string(r.byte_len.to_string())
+    sb.write_string(",\"record_type\":")
+    write_json_str(sb, r.record_type)
+    sb.write_string(",\"data_type\":")
+    write_json_str(sb, r.data_type)
+    sb.write_string(",\"summary\":")
+    write_json_str(sb, r.summary)
+    sb.write_string(",\"raw_hex\":")
+    write_json_str(sb, r.raw_hex)
+    sb.write_char('}')
+  }
+  sb.write_char(']')
+}
+
+///|
+fn parse_framed_payload(
+  raw : Bytes,
+) -> Result[(Map[String, Json], @gdsii.GdsLibrary), String] {
+  if raw.length() < 4 {
+    return Err("Export payload too short")
+  }
+  let jlen = (raw[0].to_int() << 24) |
+    (raw[1].to_int() << 16) |
+    (raw[2].to_int() << 8) |
+    raw[3].to_int()
+  if jlen < 0 || 4 + jlen > raw.length() {
+    return Err("Invalid export header length")
+  }
+  let opt_txt = @utf8.decode_lossy(raw[4:4 + jlen])
+  let gds_arr : Array[Byte] = Array(capacity=raw.length() - 4 - jlen)
+  for i = 4 + jlen; i < raw.length(); i = i + 1 {
+    gds_arr.push(raw[i])
+  }
+  let gds_raw = Bytes::from_array(gds_arr)
+  let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+    @gdsii.decode_bytes(gds_raw),
+  ) catch {
+    e => Err(e)
+  }
+  match lib_res {
+    Err(e) => Err(e.to_string())
+    Ok(lib) => {
+      let parsed : Result[Json, Error] = Ok(@json.parse(opt_txt)) catch {
+        e => Err(e)
+      }
+      match parsed {
+        Ok(Object(opts)) => Ok((opts, lib))
+        _ => Err("Invalid export JSON options")
+      }
+    }
+  }
+}
+
+///|
+fn parse_layer_pairs(opts : Map[String, Json]) -> Array[(Int32, Int32)]? {
+  if opts.get("layers") is Some(Array(larr)) {
+    let keep : Array[(Int32, Int32)] = []
+    for item in larr {
+      if item is Array(pair) && pair.length() >= 2 {
+        let l = match pair[0] {
+          Number(n, ..) => n.to_int()
+          _ => 0
+        }
+        let d = match pair[1] {
+          Number(n, ..) => n.to_int()
+          _ => 0
+        }
+        keep.push((l, d))
+      }
+    }
+    Some(keep)
+  } else {
+    None
+  }
+}
+
+///|
+fn svg_layer_color(layer : Int32) -> String {
+  match layer {
+    1 => "#3B82F6"
+    2 => "#22C55E"
+    3 => "#EF4444"
+    4 => "#14B8A6"
+    5 => "#F97316"
+    6 => "#FACC15"
+    7 => "#38BDF8"
+    8 => "#A3E635"
+    9 => "#E879F9"
+    _ => {
+      let palette = [
+        "#60A5FA", "#34D399", "#FB7185", "#FBBF24", "#2DD4BF", "#F472B6",
+      ]
+      let idx = (layer % 6 + 6) % 6
+      palette[idx]
+    }
+  }
+}
+
+///|
+fn write_xml_escaped(sb : StringBuilder, s : String) -> Unit {
+  for ch in s {
+    match ch {
+      '&' => sb.write_string("&amp;")
+      '<' => sb.write_string("&lt;")
+      '>' => sb.write_string("&gt;")
+      '"' => sb.write_string("&quot;")
+      _ => sb.write_char(ch)
+    }
+  }
+}
+
+///|
+fn build_flat_svg(
+  flat : @gdsii.FlattenedCell,
+  theme : String,
+  keep_set : Map[(Int32, Int32), Bool]?,
+) -> String {
+  let polys : Array[@gdsii.FlatPolygon] = []
+  let mut bb : @gdsii.BBox? = None
+  for p in flat.polygons {
+    let keep = match keep_set {
+      Some(m) => m.contains((p.layer, p.datatype))
+      None => true
+    }
+    if keep {
+      polys.push(p)
+      if @gdsii.BBox::from_points(p.points) is Some(pb) {
+        bb = match bb {
+          None => Some(pb)
+          Some(acc) => Some(acc.union(pb))
+        }
+      }
+    }
+  }
+  let box_val = bb.unwrap_or(@gdsii.BBox::new(0.0, 0.0, 1000.0, 1000.0))
+  let raw_w = if box_val.width() > 1.0 { box_val.width() } else { 100.0 }
+  let raw_h = if box_val.height() > 1.0 { box_val.height() } else { 100.0 }
+  let pad = 0.06 * (if raw_w > raw_h { raw_w } else { raw_h })
+  let vw = raw_w + 2.0 * pad
+  let vh = raw_h + 2.0 * pad
+  let is_light = theme == "light"
+  let bg = if is_light { "#FFFFFF" } else { "#0B0F14" }
+  let label_fill = if is_light { "#111827" } else { "#F8FAFC" }
+  let sw = (vw * 0.0014).to_string()
+  let font_sz = (vw * 0.018).to_string()
+  let sb = StringBuilder::StringBuilder(capacity=4096)
+  sb.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+  sb.write_string(vw.to_string())
+  sb.write_char(' ')
+  sb.write_string(vh.to_string())
+  sb.write_string("\">\n<rect width=\"100%\" height=\"100%\" fill=\"")
+  sb.write_string(bg)
+  sb.write_string("\"/>\n")
+  let grouped : Map[(Int32, Int32), Array[@gdsii.FlatPolygon]] = Map([])
+  let order : Array[(Int32, Int32)] = []
+  for p in polys {
+    let key = (p.layer, p.datatype)
+    match grouped.get(key) {
+      Some(arr) => arr.push(p)
+      None => {
+        grouped[key] = [p]
+        order.push(key)
+      }
+    }
+  }
+  order.sort_by(fn(a, b) {
+    if a.0 != b.0 {
+      a.0.compare(b.0)
+    } else {
+      a.1.compare(b.1)
+    }
+  })
+  for key in order {
+    let color = svg_layer_color(key.0)
+    sb.write_string("<g id=\"layer-")
+    sb.write_string(key.0.to_string())
+    sb.write_char('-')
+    sb.write_string(key.1.to_string())
+    sb.write_string("\" fill=\"")
+    sb.write_string(color)
+    sb.write_string("\" fill-opacity=\"0.35\" stroke=\"")
+    sb.write_string(color)
+    sb.write_string("\" stroke-width=\"")
+    sb.write_string(sw)
+    sb.write_string("\">\n")
+    for p in grouped.get(key).unwrap_or([]) {
+      sb.write_string("<polygon points=\"")
+      for j, pt in p.points {
+        if j > 0 {
+          sb.write_char(' ')
+        }
+        let sx = pt.x - box_val.min_x + pad
+        let sy = box_val.max_y - pt.y + pad
+        sb.write_string(sx.to_string())
+        sb.write_char(',')
+        sb.write_string(sy.to_string())
+      }
+      sb.write_string("\"/>\n")
+    }
+    sb.write_string("</g>\n")
+  }
+  let visible_texts : Array[@gdsii.FlatText] = []
+  for tx in flat.texts {
+    let keep = match keep_set {
+      Some(m) =>
+        m.contains((tx.layer, tx.texttype)) || m.contains((tx.layer, 0))
+      None => true
+    }
+    if keep {
+      visible_texts.push(tx)
+    }
+  }
+  if !visible_texts.is_empty() {
+    sb.write_string("<g id=\"labels\" fill=\"")
+    sb.write_string(label_fill)
+    sb.write_string(
+      "\" font-family=\"ui-monospace,Consolas,monospace\" font-size=\"",
+    )
+    sb.write_string(font_sz)
+    sb.write_string("\" text-anchor=\"middle\" dominant-baseline=\"middle\">\n")
+    for tx in visible_texts {
+      let sx = tx.position.x - box_val.min_x + pad
+      let sy = box_val.max_y - tx.position.y + pad
+      sb.write_string("<text x=\"")
+      sb.write_string(sx.to_string())
+      sb.write_string("\" y=\"")
+      sb.write_string(sy.to_string())
+      sb.write_string("\">")
+      write_xml_escaped(sb, tx.text)
+      sb.write_string("</text>\n")
+    }
+    sb.write_string("</g>\n")
+  }
+  sb.write_string("</svg>\n")
+  sb.to_string()
+}
+
+///|
 fn err_json(msg : String) -> Int32 {
   let sb = StringBuilder::StringBuilder()
   sb.write_string("{\"ok\":false,\"error\":")
@@ -797,10 +1164,13 @@ fn err_json(msg : String) -> Int32 {
 /// - `cmd == 1`: decode `.gds` in `in_bytes` -> JSON summary + cells + DAG + audit
 /// - `cmd == 2`: flatten cell `arg0` (max_depth=`arg1`, allow_dangling=`arg2 != 0`) -> JSON
 /// - `cmd == 3`: encode JSON library in `in_bytes` -> raw `.gds` bytes
-/// - `cmd == 4`: generate built-in IC sample (`arg0` = 0: NAND2, 1: SRAM4x4, 2: Defects) -> `.gds`
+/// - `cmd == 4`: generate built-in IC sample (`arg0` = 0: NAND2, 1: SRAM4x4, 2: Defects, 3: RingOsc) -> `.gds`
 /// - `cmd == 5`: re-export filtered/flattened `.gds` (`[4B json_len][json][gds_bytes]`) -> `.gds`
 /// - `cmd == 6`: `audit_bytes(in_bytes, grid_dbu=arg0)` -> JSON `AuditReport`
 /// - `cmd == 7`: `analyze_density` for cell index `arg0` (`tile_cols=arg1`, `tile_rows=arg2`) -> JSON
+/// - `cmd == 8`: `check_drc` for cell index `arg0` -> JSON `DrcReport`
+/// - `cmd == 9`: `inspect_records(in_bytes, offset=arg0, limit=arg1)` + `UNITS` `Real8Inspect` -> JSON
+/// - `cmd == 10`: vector `.svg` mask export (`[4B json_len][json][gds_bytes]`) -> UTF-8 SVG bytes
 pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
   let raw = Bytes::from_array(in_bytes)
   match cmd {
@@ -885,6 +1255,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
           0 => @gdsii.encode_library(@gdsii.sample_cmos_nand2())
           1 => @gdsii.encode_library(@gdsii.sample_sram_4x4())
           2 => @gdsii.sample_audit_defects()
+          3 => @gdsii.encode_library(@gdsii.sample_ring_oscillator())
           _ => raise @gdsii.InvalidGeometry("Unknown sample index")
         },
       ) catch {
@@ -898,99 +1269,54 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
         }
       }
     }
-    5 => {
-      if raw.length() < 4 {
-        return err_json("Export payload too short")
-      }
-      let jlen = (raw[0].to_int() << 24) |
-        (raw[1].to_int() << 16) |
-        (raw[2].to_int() << 8) |
-        raw[3].to_int()
-      if jlen < 0 || 4 + jlen > raw.length() {
-        return err_json("Invalid export header length")
-      }
-      let opt_txt = @utf8.decode_lossy(raw[4:4 + jlen])
-      let gds_arr : Array[Byte] = Array(capacity=raw.length() - 4 - jlen)
-      for i = 4 + jlen; i < raw.length(); i = i + 1 {
-        gds_arr.push(raw[i])
-      }
-      let gds_raw = Bytes::from_array(gds_arr)
-      let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
-        @gdsii.decode_bytes(gds_raw),
-      ) catch {
-        e => Err(e)
-      }
-      match lib_res {
-        Err(e) => err_json(e.to_string())
-        Ok(lib) => {
-          let parsed : Result[Json, Error] = Ok(@json.parse(opt_txt)) catch {
+    5 =>
+      match parse_framed_payload(raw) {
+        Err(msg) => err_json(msg)
+        Ok((opts, lib)) => {
+          let mut working = lib
+          if parse_layer_pairs(opts) is Some(keep) {
+            working = @gdsii.filter_library_layers(working, keep)
+          }
+          let do_flatten = json_bool_or(opts, "flatten", false)
+          let target_cell = json_str_or(
+            opts,
+            "cell",
+            if working.cells.is_empty() {
+              ""
+            } else {
+              working.cells[0].name
+            },
+          )
+          let out_res : Result[Bytes, @gdsii.GdsError] = Ok(
+            if do_flatten {
+              let flat = @gdsii.flatten_cell(
+                working,
+                target_cell,
+                options=@gdsii.FlattenOptions::new(allow_dangling=true),
+              )
+              @gdsii.encode_library(
+                @gdsii.clip_flattened_to_library(
+                  flat,
+                  working.user_unit_per_dbu,
+                  working.meters_per_dbu,
+                  lib_name=working.name,
+                ),
+              )
+            } else {
+              @gdsii.encode_library(working)
+            },
+          ) catch {
             e => Err(e)
           }
-          match parsed {
-            Err(_) => err_json("Invalid export JSON options")
-            Ok(Object(opts)) => {
-              let mut working = lib
-              if opts.get("layers") is Some(Array(larr)) {
-                let keep : Array[(Int32, Int32)] = []
-                for item in larr {
-                  if item is Array(pair) && pair.length() >= 2 {
-                    let l = match pair[0] {
-                      Number(n, ..) => n.to_int()
-                      _ => 0
-                    }
-                    let d = match pair[1] {
-                      Number(n, ..) => n.to_int()
-                      _ => 0
-                    }
-                    keep.push((l, d))
-                  }
-                }
-                working = @gdsii.filter_library_layers(working, keep)
-              }
-              let do_flatten = json_bool_or(opts, "flatten", false)
-              let target_cell = json_str_or(
-                opts,
-                "cell",
-                if working.cells.is_empty() {
-                  ""
-                } else {
-                  working.cells[0].name
-                },
-              )
-              let out_res : Result[Bytes, @gdsii.GdsError] = Ok(
-                if do_flatten {
-                  let flat = @gdsii.flatten_cell(
-                    working,
-                    target_cell,
-                    options=@gdsii.FlattenOptions::new(allow_dangling=true),
-                  )
-                  @gdsii.encode_library(
-                    @gdsii.clip_flattened_to_library(
-                      flat,
-                      working.user_unit_per_dbu,
-                      working.meters_per_dbu,
-                      lib_name=working.name,
-                    ),
-                  )
-                } else {
-                  @gdsii.encode_library(working)
-                },
-              ) catch {
-                e => Err(e)
-              }
-              match out_res {
-                Err(e) => err_json(e.to_string())
-                Ok(out_gds) => {
-                  set_out_bytes(out_gds)
-                  0
-                }
-              }
+          match out_res {
+            Err(e) => err_json(e.to_string())
+            Ok(out_gds) => {
+              set_out_bytes(out_gds)
+              0
             }
-            _ => err_json("Export options must be a JSON object")
           }
         }
       }
-    }
     6 => {
       let grid = if arg0 > 0 { arg0 } else { 5 }
       let rep = @gdsii.audit_bytes(raw, grid_dbu=grid)
@@ -1035,6 +1361,98 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
         }
       }
     }
+    8 => {
+      let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
+        @gdsii.decode_bytes(raw),
+      ) catch {
+        e => Err(e)
+      }
+      match lib_res {
+        Err(e) => err_json(e.to_string())
+        Ok(lib) => {
+          if arg0 < 0 || arg0 >= lib.cells.length() {
+            return err_json("Invalid cell index")
+          }
+          let cname = lib.cells[arg0].name
+          let drc_res : Result[@gdsii.DrcReport, @gdsii.GdsError] = Ok(
+            @gdsii.check_drc(lib, cname),
+          ) catch {
+            e => Err(e)
+          }
+          match drc_res {
+            Err(e) => err_json(e.to_string())
+            Ok(drc) => {
+              let sb = StringBuilder::StringBuilder(capacity=2048)
+              sb.write_string("{\"ok\":true,\"drc\":")
+              write_drc_json(sb, drc)
+              sb.write_char('}')
+              set_out_str(sb.to_string())
+              0
+            }
+          }
+        }
+      }
+    }
+    9 => {
+      let offset = if arg0 > 0 { arg0 } else { 0 }
+      let limit = if arg1 > 0 { arg1 } else { 256 }
+      let (total, recs) = @gdsii.inspect_records(raw, offset~, limit~)
+      let sb = StringBuilder::StringBuilder(capacity=4096)
+      sb.write_string("{\"ok\":true,\"total_records\":")
+      sb.write_string(total.to_string())
+      sb.write_string(",\"byte_length\":")
+      sb.write_string(raw.length().to_string())
+      sb.write_string(",\"units_real8\":")
+      write_units_real8_json(sb, raw)
+      sb.write_string(",\"records\":")
+      write_records_json(sb, recs)
+      sb.write_char('}')
+      set_out_str(sb.to_string())
+      0
+    }
+    10 =>
+      match parse_framed_payload(raw) {
+        Err(msg) => err_json(msg)
+        Ok((opts, lib)) => {
+          let target_cell = json_str_or(
+            opts,
+            "cell",
+            if lib.cells.is_empty() {
+              ""
+            } else {
+              lib.cells[0].name
+            },
+          )
+          let theme = json_str_or(opts, "theme", "dark")
+          let keep_set : Map[(Int32, Int32), Bool]? = match
+            parse_layer_pairs(opts) {
+            Some(pairs) => {
+              let m : Map[(Int32, Int32), Bool] = Map([])
+              for p in pairs {
+                m[p] = true
+              }
+              Some(m)
+            }
+            None => None
+          }
+          let flat_res : Result[@gdsii.FlattenedCell, @gdsii.GdsError] = Ok(
+            @gdsii.flatten_cell(
+              lib,
+              target_cell,
+              options=@gdsii.FlattenOptions::new(allow_dangling=true),
+            ),
+          ) catch {
+            e => Err(e)
+          }
+          match flat_res {
+            Err(e) => err_json(e.to_string())
+            Ok(flat) => {
+              set_out_str(build_flat_svg(flat, theme, keep_set))
+              0
+            }
+          }
+        }
+      }
     _ => err_json("Unknown bridge command " + cmd.to_string())
   }
 }

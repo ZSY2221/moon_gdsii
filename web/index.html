@@ -1,100 +1,206 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>moon_gdsii · Pure MoonBit Wasm-GC IC Layout Viewer</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%230284c7'/><text x='16' y='21' font-family='monospace' font-size='13' font-weight='bold' fill='white' text-anchor='middle'>G2</text></svg>" />
+  <title>MoonGDSII · Calma GDSII v6.0 IC Layout Workbench</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='4' fill='%2311161D' stroke='%23F59E0B' stroke-width='2'/><rect x='7' y='7' width='8' height='18' fill='%2338BDF8' fill-opacity='0.45' stroke='%2338BDF8' stroke-width='1.5'/><rect x='7' y='13' width='18' height='6' fill='%23F59E0B' fill-opacity='0.45' stroke='%23F59E0B' stroke-width='1.5'/></svg>" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <span class="brand-logo">GDSII</span>
-      <div class="brand-text">
-        <h1>moon_gdsii <small>v6.0</small></h1>
-        <span class="brand-sub">Pure MoonBit Physical Layout Engine &amp; Tapeout Auditor</span>
+    <div class="tb-group tb-brand">
+      <button id="btn-drawer-left" class="btn btn-icon mobile-only" title="图层与层次">图层</button>
+      <div class="brand-mark" aria-hidden="true">
+        <span class="bm-a"></span>
+        <span class="bm-b"></span>
+      </div>
+      <div class="brand-title">
+        <span class="brand-name">MoonGDSII</span>
+        <span class="brand-ver mono">v6.0</span>
       </div>
     </div>
 
-    <div class="toolbar-group" role="group" aria-label="Built-in IC Samples">
-      <button id="btn-sample-0" class="btn btn-sample active" data-sample="0">1. CMOS NAND2 标准单元</button>
-      <button id="btn-sample-1" class="btn btn-sample" data-sample="1">2. 4×4 SRAM 层次阵列</button>
-      <button id="btn-sample-2" class="btn btn-sample" data-sample="2">3. 流片异常审计样本</button>
-    </div>
+    <div class="tb-sep"></div>
 
-    <div class="toolbar-group">
-      <label class="btn btn-outline file-label" for="file-input">打开 .gds 文件</label>
+    <div class="tb-group tb-mid-group" role="group" aria-label="Built-in IC Macros">
+      <div class="segmented" id="sample-switch">
+        <button class="seg-btn active" data-sample="3" title="5-Stage CMOS Ring Oscillator (DRC Clean)">Ring Osc</button>
+        <button class="seg-btn" data-sample="1" title="Hierarchical 4x4 SRAM Macro">4×4 SRAM</button>
+        <button class="seg-btn" data-sample="0" title="CMOS NAND2 Standard Cell">NAND2</button>
+        <button class="seg-btn" data-sample="2" title="Tapeout Defects Audit Sample">Defects</button>
+      </div>
+      <label class="btn btn-outline" for="file-input" title="Load Local GDSII Stream">打开 .gds</label>
       <input id="file-input" type="file" accept=".gds,.gds2,.sf" hidden />
-      <div class="segmented" role="group" aria-label="View Mode">
-        <button id="btn-mode-flat" class="seg-btn active">展平视图</button>
-        <button id="btn-mode-hier" class="seg-btn">层次视图</button>
-      </div>
-      <button id="btn-fit" class="btn btn-outline" title="Fit to View">适应全图</button>
-      <button id="btn-zoom-in" class="btn btn-outline" title="Zoom In">+</button>
-      <button id="btn-zoom-out" class="btn btn-outline" title="Zoom Out">-</button>
-      <button id="btn-grid" class="btn btn-outline active" title="Toggle Grid">网格</button>
-      <button id="btn-export" class="btn btn-primary" title="Export Filtered/Flattened GDSII">导出 .gds</button>
     </div>
 
-    <div class="engine-status">
-      <span id="engine-badge" class="badge badge-loading">Loading Engine...</span>
+    <div class="tb-sep"></div>
+
+    <div class="tb-group tb-mid-group">
+      <div class="segmented" role="group" aria-label="Viewport Mode">
+        <button id="btn-view-2d" class="seg-btn active" data-vmode="2d">2D 版图</button>
+        <button id="btn-view-25d" class="seg-btn" data-vmode="25d">2.5D 工艺层叠</button>
+        <button id="btn-view-cmp" class="seg-btn" data-vmode="cmp">CMP 热力图</button>
+      </div>
+      <div class="segmented" role="group" aria-label="CAD Tools">
+        <button id="btn-tool-select" class="seg-btn active" title="选择与平移 (V)">选择 <kbd>V</kbd></button>
+        <button id="btn-tool-ruler" class="seg-btn" title="微米标尺测量 (R)">标尺 <kbd>R</kbd></button>
+      </div>
+      <button id="btn-fit" class="btn btn-outline" title="适应全图 (F)">全图 <kbd>F</kbd></button>
+      <button id="btn-hier-toggle" class="btn btn-outline" title="切换展平/顶层实例边框">展平</button>
+    </div>
+
+    <div class="tb-spacer"></div>
+
+    <div class="tb-group tb-right-group">
+      <div class="export-group" role="group" aria-label="Exports">
+        <button id="btn-export-gds" class="btn btn-outline" title="导出过滤/展平后的二进制 .gds">.gds</button>
+        <button id="btn-export-svg" class="btn btn-outline" title="由 MoonBit 引擎导出矢量 SVG 掩模">.svg</button>
+        <button id="btn-export-json" class="btn btn-outline" title="导出流片合规与 DRC 报告 JSON">JSON</button>
+      </div>
+      <button id="btn-theme" class="btn btn-outline" title="切换 Photomask Obsidian / Cleanroom Paper 主题">纸白</button>
+      <button id="btn-drawer-right" class="btn btn-icon mobile-only" title="统计、DRC 与二进制">检查</button>
+      <span id="engine-badge" class="engine-badge loading mono">Loading...</span>
     </div>
   </header>
 
-  <main class="workspace">
-    <aside class="sidebar sidebar-left">
-      <section class="panel">
-        <div class="panel-header">
-          <h2>工艺图层 (Layers)</h2>
-          <div class="mini-actions">
-            <button id="btn-layers-all" class="link-btn">全选</button>
-            <button id="btn-layers-none" class="link-btn">全隐</button>
+  <main class="workbench">
+    <aside id="dock-left" class="dock dock-left">
+      <section class="pane pane-lsw">
+        <div class="pane-head">
+          <h2>图层 (LSW)</h2>
+          <div class="head-actions">
+            <button id="btn-layers-all" class="tiny-btn">全显</button>
+            <button id="btn-layers-solo" class="tiny-btn">独显</button>
+            <button id="btn-layers-none" class="tiny-btn">隐藏</button>
           </div>
         </div>
-        <div id="layer-list" class="scroll-list"></div>
+        <div class="opacity-bar">
+          <span class="op-label">填充透明</span>
+          <input id="fill-opacity" type="range" min="15" max="85" value="38" />
+          <span id="fill-opacity-val" class="op-val mono">38%</span>
+        </div>
+        <div id="layer-list" class="scroll-area"></div>
       </section>
 
-      <section class="panel">
-        <div class="panel-header">
+      <section class="pane pane-cells">
+        <div class="pane-head">
           <h2>单元层次树 (Cells)</h2>
-          <span id="cell-count-badge" class="count-pill">0</span>
+          <span id="cell-count-badge" class="pill mono">0</span>
         </div>
-        <div id="cell-list" class="scroll-list"></div>
+        <div id="cell-list" class="scroll-area"></div>
       </section>
     </aside>
 
-    <section class="viewport-wrap" id="drop-zone">
+    <section class="viewport" id="drop-zone">
       <canvas id="layout-canvas"></canvas>
-      <div id="drop-overlay" class="drop-overlay hidden">释放以加载本地 GDSII (.gds) 版图文件</div>
-      <div class="hud-bottom-left">
-        <div class="scale-bar-wrap">
-          <div id="scale-bar" class="scale-bar"></div>
-          <span id="scale-label">1.00 µm</span>
-        </div>
+
+      <div id="stack-controls" class="floating-bar hidden">
+        <span class="fb-title">2.5D Z轴层距</span>
+        <input id="z-explode-slider" type="range" min="40" max="240" value="125" />
+        <span id="z-explode-val" class="mono fb-val">1.25×</span>
+        <span class="fb-sep"></span>
+        <button id="btn-reset-25d" class="tiny-btn">重置视角</button>
+        <span class="fb-hint">左键旋转 · 滚轮缩放 · Shift平移</span>
       </div>
-      <div class="hud-bottom-right" id="cursor-coords">X: 0.000 µm · Y: 0.000 µm (0, 0 DBU)</div>
-      <div class="hud-top-left" id="viewport-meta">Ready</div>
+
+      <div id="ruler-pill" class="floating-pill hidden">
+        <span id="ruler-count-txt" class="mono">标尺 ×1</span>
+        <button id="btn-clear-rulers" class="tiny-btn">清空 Esc</button>
+      </div>
+
+      <div id="poly-card" class="inspector-card hidden">
+        <div class="ic-head">
+          <span id="ic-title" class="mono">Polygon</span>
+          <button id="btn-close-poly" class="tiny-btn">×</button>
+        </div>
+        <div id="ic-body" class="ic-grid mono"></div>
+      </div>
+
+      <div id="drop-overlay" class="drop-overlay hidden">
+        <div class="drop-box">释放以加载本地 GDSII (.gds) 版图流</div>
+      </div>
+
+      <footer class="viewport-hud mono">
+        <div class="hud-left">
+          <div class="scale-wrap">
+            <div id="scale-bar" class="scale-line"></div>
+            <span id="scale-label">1.00 µm</span>
+          </div>
+          <span class="hud-sep"></span>
+          <span id="cursor-coords">X: 0.000 µm  Y: 0.000 µm  (0, 0 DBU)</span>
+        </div>
+        <div class="hud-right">
+          <span id="viewport-meta" class="hud-meta">Ready</span>
+          <span class="hud-sep"></span>
+          <span id="perf-timing" class="hud-timing">0.0 ms</span>
+        </div>
+      </footer>
     </section>
 
-    <aside class="sidebar sidebar-right">
-      <section class="panel">
-        <div class="panel-header">
-          <h2>版图统计与 CMP 密度</h2>
-          <span id="chip-area-pill" class="count-pill">0 µm²</span>
-        </div>
-        <div id="density-summary" class="summary-grid"></div>
-        <div id="density-bars" class="scroll-list"></div>
-      </section>
+    <aside id="dock-right" class="dock dock-right">
+      <nav class="tab-bar" role="tablist">
+        <button class="tab-btn active" data-tab="stats" role="tab">统计与 CMP</button>
+        <button class="tab-btn" data-tab="drc" role="tab">
+          审计与 DRC <span id="tab-drc-badge" class="tab-badge mono">0</span>
+        </button>
+        <button class="tab-btn" data-tab="binary" role="tab">二进制透视</button>
+      </nav>
 
-      <section class="panel">
-        <div class="panel-header">
-          <h2>流片合规审计 (Tapeout Audit)</h2>
-          <span id="audit-pill" class="count-pill">0</span>
+      <div id="tab-stats" class="tab-panel active">
+        <div id="kpi-strip" class="kpi-grid"></div>
+        <div class="subhead">
+          <span>分图层面积与密度占比</span>
+          <span id="chip-area-pill" class="pill mono">0 µm²</span>
         </div>
-        <div id="audit-banner" class="audit-banner"></div>
-        <div id="audit-list" class="scroll-list"></div>
-      </section>
+        <div id="density-bars" class="scroll-area density-scroll"></div>
+        <div class="subhead">
+          <span>4×4 CMP 局部窗口密度</span>
+          <span id="cmp-window-range" class="mono muted-val">0% – 0%</span>
+        </div>
+        <div id="cmp-minimap" class="cmp-minimap"></div>
+      </div>
+
+      <div id="tab-drc" class="tab-panel">
+        <div id="drc-banner" class="status-banner"></div>
+        <div class="filter-row" role="group" aria-label="Issue Filters">
+          <button class="tiny-btn active" data-filter="all">全部</button>
+          <button class="tiny-btn" data-filter="drc">DRC</button>
+          <button class="tiny-btn" data-filter="error">错误</button>
+          <button class="tiny-btn" data-filter="warning">警告</button>
+        </div>
+        <div id="issues-list" class="scroll-area"></div>
+      </div>
+
+      <div id="tab-binary" class="tab-panel">
+        <div class="subhead">
+          <span>IBM System/360 REAL8 (UNITS)</span>
+          <span id="real8-offset" class="pill mono">@0x0000</span>
+        </div>
+        <div id="real8-card" class="real8-card mono"></div>
+        <div class="subhead">
+          <span>原始二进制记录流</span>
+          <div class="pager mono">
+            <button id="btn-rec-prev" class="tiny-btn">上一页</button>
+            <span id="rec-page-label">0–0 / 0</span>
+            <button id="btn-rec-next" class="tiny-btn">下一页</button>
+          </div>
+        </div>
+        <div class="rec-table-wrap scroll-area">
+          <table class="rec-table mono">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Off</th>
+                <th>Len</th>
+                <th>Record</th>
+                <th>Payload</th>
+              </tr>
+            </thead>
+            <tbody id="rec-tbody"></tbody>
+          </table>
+        </div>
+      </div>
     </aside>
   </main>
 

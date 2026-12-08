@@ -2,7 +2,7 @@
 
 > **Pure MoonBit, zero-dependency, zero-FFI Calma GDSII v6.0 IC physical layout streaming codec, hierarchy flattener, tapeout conformance auditor, and CMP pattern density analyzer.** Compiles one codebase to **Wasm-GC**, **JS**, and **Native**.
 
-[简体中文文档](./README.zh-CN.md) · [Deduplication Audit](./docs/DEDUP_AUDIT.md) · [gdstk Cross-Validation Report](./docs/ORACLE_REPORT.md)
+[简体中文文档](https://github.com/ZSY2221/moon_gdsii/blob/main/README.zh-CN.md) · [Deduplication Audit](https://github.com/ZSY2221/moon_gdsii/blob/main/docs/DEDUP_AUDIT.md) · [gdstk Cross-Validation Report](https://github.com/ZSY2221/moon_gdsii/blob/main/docs/ORACLE_REPORT.md) · [Live CAD Demo](https://zsy2221.github.io/moon_gdsii/)
 
 ---
 
@@ -110,7 +110,7 @@ tools/oracle/venv/Scripts/python tools/oracle/oracle_runner.py
 
 ## Offline Wasm-GC CAD Workbench (`web/`)
 
-Live GitHub Pages Demo: `https://zsy2221.github.io/moon_gdsii/`
+Live GitHub Pages Demo: [https://zsy2221.github.io/moon_gdsii/](https://zsy2221.github.io/moon_gdsii/)
 
 The repository includes a zero-CDN, 100% offline KLayout-style CAD workbench powered directly by MoonBit Wasm-GC (`332,456` bytes, zero host imports) with automatic JS fallback and two precision themes (**Photomask Obsidian** dark & **Cleanroom Paper** light):
 

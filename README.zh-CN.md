@@ -2,7 +2,7 @@
 
 > **纯 MoonBit、零外部依赖、零 FFI 实现的 Calma GDSII v6.0 集成电路物理版图流式编解码、层次展平、流片合规审计与图形密度分析引擎**，一套源码同时编译至 **Wasm-GC**、**JS** 与 **Native**。
 
-[English README](./README.md) · [查重与生态审计](./docs/DEDUP_AUDIT.md) · [gdstk 双向互操作实测报告](./docs/ORACLE_REPORT.md)
+[English README](https://github.com/ZSY2221/moon_gdsii/blob/main/README.md) · [查重与生态审计](https://github.com/ZSY2221/moon_gdsii/blob/main/docs/DEDUP_AUDIT.md) · [gdstk 双向互操作实测报告](https://github.com/ZSY2221/moon_gdsii/blob/main/docs/ORACLE_REPORT.md) · [在线 CAD 演示](https://zsy2221.github.io/moon_gdsii/)
 
 ---
 
@@ -108,7 +108,7 @@ tools/oracle/venv/Scripts/python tools/oracle/oracle_runner.py
 
 ## 离线 Wasm-GC 交互式芯片 CAD 工作台（`web/`）
 
-GitHub Pages 在线演示：`https://zsy2221.github.io/moon_gdsii/`
+GitHub Pages 在线演示：[https://zsy2221.github.io/moon_gdsii/](https://zsy2221.github.io/moon_gdsii/)
 
 提供零外部 CDN、100% 离线与 `/moon_gdsii/` 子路径兼容的工业级半导体版图工作台，直接由 `web/engine/gdsii_bridge.wasm`（332,456 字节，零宿主导入）驱动并支持 JS 自动回退，内置 **Photomask Obsidian（暗色光刻）** 与 **Cleanroom Paper（净室纸白）** 双主题：
 

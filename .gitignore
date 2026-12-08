@@ -4,6 +4,7 @@ target/
 target
 .mooncakes/
 .moonagent/
+AGENTS.md
 tools/**/venv/
 tools/**/__pycache__/
 node_modules/

@@ -1,0 +1,97 @@
+///|
+fn summarize_lib(label : String, lib : @gdsii.GdsLibrary) -> Unit {
+  let dag = @gdsii.build_cell_dag(lib)
+  let rep = @gdsii.audit_library(lib)
+  println("=== " + label + " ===")
+  println(
+    "Library: " +
+    lib.name +
+    " | Cells: " +
+    lib.cells.length().to_string() +
+    " | Top: " +
+    dag.top_cells.join(", "),
+  )
+  println(
+    "Audit: " +
+    rep.error_count.to_string() +
+    " errors, " +
+    rep.warning_count.to_string() +
+    " warnings",
+  )
+  let top = if dag.top_cells.is_empty() {
+    lib.cells[0].name
+  } else {
+    dag.top_cells[0]
+  }
+  let den_res : Result[@gdsii.DensityReport, @gdsii.GdsError] = Ok(
+    @gdsii.analyze_density(lib, top),
+  ) catch {
+    e => Err(e)
+  }
+  match den_res {
+    Err(e) => println("Density skipped: " + e.to_string())
+    Ok(den) => {
+      println("Chip area (um^2): " + den.chip_area_um2.to_string())
+      for l in den.layers {
+        println(
+          "  Layer (" +
+          l.layer.to_string() +
+          "," +
+          l.datatype.to_string() +
+          "): polys=" +
+          l.polygon_count.to_string() +
+          " area=" +
+          l.area_um2.to_string() +
+          " um^2 density=" +
+          (l.density_ratio * 100.0).to_string() +
+          "%",
+        )
+      }
+    }
+  }
+  let enc_res : Result[Bytes, @gdsii.GdsError] = Ok(@gdsii.encode_library(lib)) catch {
+    e => Err(e)
+  }
+  match enc_res {
+    Ok(bytes) => {
+      let stats_res : Result[@gdsii.StreamStats, @gdsii.GdsError] = Ok(
+        @gdsii.scan_stream_stats([bytes]),
+      ) catch {
+        e => Err(e)
+      }
+      if stats_res is Ok(st) {
+        println(
+          "Encoded GDSII size: " +
+          bytes.length().to_string() +
+          " bytes | Records: " +
+          st.record_count.to_string(),
+        )
+      }
+    }
+    Err(e) => println("Encode error: " + e.to_string())
+  }
+}
+
+///|
+fn main {
+  summarize_lib("CMOS NAND2 Standard Cell", @gdsii.sample_cmos_nand2())
+  summarize_lib("Hierarchical 4x4 SRAM Macro", @gdsii.sample_sram_4x4())
+  let defect_bytes_res : Result[Bytes, @gdsii.GdsError] = Ok(
+    @gdsii.sample_audit_defects(),
+  ) catch {
+    e => Err(e)
+  }
+  if defect_bytes_res is Ok(defect_bytes) {
+    let aud = @gdsii.audit_bytes(defect_bytes)
+    println("=== Defective Tapeout Audit Sample ===")
+    println(
+      "Errors: " +
+      aud.error_count.to_string() +
+      " | Warnings: " +
+      aud.warning_count.to_string(),
+    )
+    for iss in aud.issues {
+      println("  [" + iss.code + "] " + iss.cell_name + ": " + iss.message)
+    }
+  }
+}

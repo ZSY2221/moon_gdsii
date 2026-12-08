@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>moon_gdsii · Pure MoonBit Wasm-GC IC Layout Viewer</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%230284c7'/><text x='16' y='21' font-family='monospace' font-size='13' font-weight='bold' fill='white' text-anchor='middle'>G2</text></svg>" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">GDSII</span>
+      <div class="brand-text">
+        <h1>moon_gdsii <small>v6.0</small></h1>
+        <span class="brand-sub">Pure MoonBit Physical Layout Engine &amp; Tapeout Auditor</span>
+      </div>
+    </div>
+
+    <div class="toolbar-group" role="group" aria-label="Built-in IC Samples">
+      <button id="btn-sample-0" class="btn btn-sample active" data-sample="0">1. CMOS NAND2 标准单元</button>
+      <button id="btn-sample-1" class="btn btn-sample" data-sample="1">2. 4×4 SRAM 层次阵列</button>
+      <button id="btn-sample-2" class="btn btn-sample" data-sample="2">3. 流片异常审计样本</button>
+    </div>
+
+    <div class="toolbar-group">
+      <label class="btn btn-outline file-label" for="file-input">打开 .gds 文件</label>
+      <input id="file-input" type="file" accept=".gds,.gds2,.sf" hidden />
+      <div class="segmented" role="group" aria-label="View Mode">
+        <button id="btn-mode-flat" class="seg-btn active">展平视图</button>
+        <button id="btn-mode-hier" class="seg-btn">层次视图</button>
+      </div>
+      <button id="btn-fit" class="btn btn-outline" title="Fit to View">适应全图</button>
+      <button id="btn-zoom-in" class="btn btn-outline" title="Zoom In">+</button>
+      <button id="btn-zoom-out" class="btn btn-outline" title="Zoom Out">-</button>
+      <button id="btn-grid" class="btn btn-outline active" title="Toggle Grid">网格</button>
+      <button id="btn-export" class="btn btn-primary" title="Export Filtered/Flattened GDSII">导出 .gds</button>
+    </div>
+
+    <div class="engine-status">
+      <span id="engine-badge" class="badge badge-loading">Loading Engine...</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="sidebar sidebar-left">
+      <section class="panel">
+        <div class="panel-header">
+          <h2>工艺图层 (Layers)</h2>
+          <div class="mini-actions">
+            <button id="btn-layers-all" class="link-btn">全选</button>
+            <button id="btn-layers-none" class="link-btn">全隐</button>
+          </div>
+        </div>
+        <div id="layer-list" class="scroll-list"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>单元层次树 (Cells)</h2>
+          <span id="cell-count-badge" class="count-pill">0</span>
+        </div>
+        <div id="cell-list" class="scroll-list"></div>
+      </section>
+    </aside>
+
+    <section class="viewport-wrap" id="drop-zone">
+      <canvas id="layout-canvas"></canvas>
+      <div id="drop-overlay" class="drop-overlay hidden">释放以加载本地 GDSII (.gds) 版图文件</div>
+      <div class="hud-bottom-left">
+        <div class="scale-bar-wrap">
+          <div id="scale-bar" class="scale-bar"></div>
+          <span id="scale-label">1.00 µm</span>
+        </div>
+      </div>
+      <div class="hud-bottom-right" id="cursor-coords">X: 0.000 µm · Y: 0.000 µm (0, 0 DBU)</div>
+      <div class="hud-top-left" id="viewport-meta">Ready</div>
+    </section>
+
+    <aside class="sidebar sidebar-right">
+      <section class="panel">
+        <div class="panel-header">
+          <h2>版图统计与 CMP 密度</h2>
+          <span id="chip-area-pill" class="count-pill">0 µm²</span>
+        </div>
+        <div id="density-summary" class="summary-grid"></div>
+        <div id="density-bars" class="scroll-list"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>流片合规审计 (Tapeout Audit)</h2>
+          <span id="audit-pill" class="count-pill">0</span>
+        </div>
+        <div id="audit-banner" class="audit-banner"></div>
+        <div id="audit-list" class="scroll-list"></div>
+      </section>
+    </aside>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

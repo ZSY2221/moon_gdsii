@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  moonbit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Check formatting, interface, and docs
+        run: |
+          moon fmt --check
+          moon info
+          git diff --exit-code pkg.generated.mbti
+          moon doc -q
+
+      - name: Check and test core package (wasm-gc, js, native)
+        run: |
+          moon check --deny-warn --target wasm-gc
+          moon check --deny-warn --target js
+          moon check --deny-warn --target native
+          moon test --deny-warn --target wasm-gc
+          moon test --deny-warn --target js
+          moon test --deny-warn --target native
+
+      - name: Verify standalone bridge and CLI example
+        run: |
+          moon -C web/bridge build --target wasm-gc --release
+          moon -C web/bridge build --target js --release
+          moon -C examples/gds_cli check --deny-warn --target wasm-gc
+          moon -C examples/gds_cli run . --target wasm-gc
+
+      - name: Verify clean Mooncakes package list
+        run: |
+          moon package --list
+          ! moon package --list | grep -E '^(tools|web|examples|deliverables|docs)/'
+
+      - name: Setup Node.js and run offline Wasm-GC smoke test
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run Wasm-GC and JS web engine smoke test
+        run: node web/smoke_test.mjs

@@ -2,7 +2,7 @@
 
 - **Audit Date**: `2026-12-08`
 - **Toolchain**: `moon 0.1.20261119` (`moonc v0.10.22+124d61d05`)
-- **Result**: **0 collisions** — No Calma GDSII (`GDSII` / `GDS2`) or SEMI `OASIS` IC physical layout library exists on Mooncakes or GitHub in pure MoonBit.
+- The pre-release queries below returned no overlapping pure-MoonBit GDSII or OASIS library as of the audit date.
 
 ## 1. Local Registry (`moon search`) Verification Log
 
@@ -24,7 +24,7 @@ All queries executed on `2026-12-08`:
 
 ## 2. Complementarity with Existing MoonBit EDA Ecosystem
 
-`moon search eda` on `2026-12-08` returned 7 modules across transistor simulation, cell timing, RC parasitics, routing, and PCB fabrication. None read, write, flatten, or audit **Calma GDSII v6.0** binary IC photomask layouts:
+`moon search eda` on `2026-12-08` returned 7 modules across transistor simulation, cell timing, RC parasitics, routing, and PCB fabrication. The recorded matches serve adjacent stages of the EDA flow:
 
 | Package (`mooncakes.io`) | EDA Flow Stage | Data Domain | Relationship to `ZSY2221/gdsii` |
 | --- | --- | --- | --- |
@@ -35,7 +35,6 @@ All queries executed on `2026-12-08`:
 | `zhuguiyuan/eda-router@0.1.3` | Place & Route | Congestion-aware routing | Routing topology before GDSII stream-out |
 | `001-Elsa/gerberguard@0.1.0` | PCB Manufacturing | RS-274X Gerber (board level) | Adjacent board preflight, distinct from IC silicon mask GDSII |
 | `IvanAXu/BioSeqs@0.1.16` | Bioinformatics (`edaseq_demo`) | Sequence analysis | Unrelated |
-| **`ZSY2221/gdsii@0.1.2`** | **IC Physical Layout & Tapeout** | **Calma GDSII v6.0 binary stream** | **Fills the IC silicon mask layout, hierarchy flattening, CMP density & tapeout audit stage** |
+| **`ZSY2221/gdsii@0.2.0`** | **IC Physical Layout & Tapeout** | **Calma GDSII v6.0 binary stream** | **Adds layout hierarchy, polygon sizing, DRC, and four-terminal SPICE export** |
 
-## 3. Earlier Candidate Note (`moon_comtrade`)
-Initial audit on `2026-12-08` for COMTRADE power fault recording detected `dongxuan2012/oscbridge@0.2.0` (`https://github.com/dongxuan2012/moonbit-oscbridge`, published `2026-09-30`, COMTRADE-1999 ASCII parser + Arrow export). Per zero-collision policy, `moon_comtrade` was aborted cleanly before writing any file and switched to `ZSY2221/gdsii`.
+The 0.2.0 export provides a SPICE subcircuit boundary for simulators that accept four-terminal MOS devices. The checked `hsy-bit/moonbit-circuit-solver` parser models MOS with D/G/S and a model name. Its representation needs B and W/L support to preserve the deck in full. [Downstream parser](https://github.com/hsy-bit/moonbit-circuit-solver/blob/249fad4b2863a4a81cb13a6c7a4924b2e13fa2b0/src/spice/parser.mbt#L228)

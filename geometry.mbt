@@ -789,6 +789,11 @@ pub fn polygon_bbox(points : Array[PointF]) -> BBox? {
 /// }
 /// ```
 pub fn polygon_area(points : Array[PointF]) -> Double {
+  signed_polygon_area(points).abs()
+}
+
+///|
+fn signed_polygon_area(points : Array[PointF]) -> Double {
   let n = points.length()
   if n < 3 {
     return 0.0
@@ -805,7 +810,7 @@ pub fn polygon_area(points : Array[PointF]) -> Double {
     correction = next - sum - (cross - correction)
     sum = next
   }
-  (sum * 0.5).abs()
+  sum * 0.5
 }
 
 ///|

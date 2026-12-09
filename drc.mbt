@@ -250,75 +250,65 @@ fn merge_crossing_intervals(
 }
 
 ///|
-/// Measures exact minimum orthogonal span width for a Manhattan polygon via
-/// vertical and horizontal slab scanlines with touching-interval merging so
-/// GDSII keyhole slits never split valid width spans.
-fn measure_polygon_min_width(pts : Array[PointF], bb : BBox) -> Double {
-  if !is_manhattan_polygon(pts) {
-    let w = bb.width()
-    let h = bb.height()
-    return if w < h { w } else { h }
+fn min_axis_span(
+  pts : Array[PointF],
+  bound : Double,
+  vertical : Bool,
+  spend : (Int32) -> Unit raise GdsError,
+) -> Double raise GdsError {
+  let positions : Array[Double] = []
+  let levels : Array[Double] = []
+  let indexed : Array[(Int32, BBox)] = []
+  for i, a in pts {
+    let b = pts[(i + 1) % pts.length()]
+    let (c0, l0, c1, l1) = if vertical {
+      (a.x, a.y, b.x, b.y)
+    } else {
+      (a.y, a.x, b.y, b.x)
+    }
+    positions.push(c0)
+    if (l0 - l1).abs() <= 1.0e-6 && (c0 - c1).abs() > 1.0e-6 {
+      let (lo, hi) = if c0 < c1 { (c0, c1) } else { (c1, c0) }
+      indexed.push((levels.length(), BBox::new(lo, 0.0, hi, 0.0)))
+      levels.push(l0)
+    }
   }
-  let mut min_w = if bb.width() < bb.height() {
-    bb.width()
+  let coords = sort_unique_coords(positions)
+  let index = SpatialIndex::new(indexed)
+  let mut limit = bound
+  for i = 1; i < coords.length(); i = i + 1 {
+    let mid = coords[i - 1] * 0.5 + coords[i] * 0.5
+    let hits = index.query(BBox::new(mid, 0.0, mid, 0.0))
+    spend(hits.length())
+    let crossings = hits.map(fn(j) { levels[j] })
+    crossings.sort_by(fn(a, b) { a.compare(b) })
+    for interval in merge_crossing_intervals(crossings) {
+      let span = interval.1 - interval.0
+      if span > 1.0e-6 && span < limit {
+        limit = span
+      }
+    }
+  }
+  limit
+}
+
+///|
+/// Measures the minimum Manhattan span using indexed scanline crossings.
+/// Tangent intervals across a keyhole slit are merged before measuring.
+fn measure_polygon_min_width(
+  pts : Array[PointF],
+  bb : BBox,
+  rectangle : Bool,
+  spend : (Int32) -> Unit raise GdsError,
+) -> Double raise GdsError {
+  let w = bb.width()
+  let h = bb.height()
+  let bound = if w < h { w } else { h }
+  if rectangle || !is_manhattan_polygon(pts) {
+    bound
   } else {
-    bb.height()
+    min_axis_span(pts, min_axis_span(pts, bound, true, spend), false, spend)
   }
-  let xs_raw : Array[Double] = Array(capacity=pts.length())
-  let ys_raw : Array[Double] = Array(capacity=pts.length())
-  for p in pts {
-    xs_raw.push(p.x)
-    ys_raw.push(p.y)
-  }
-  let xs = sort_unique_coords(xs_raw)
-  let ys = sort_unique_coords(ys_raw)
-  // Vertical spans across each X slab
-  for i = 0; i + 1 < xs.length(); i = i + 1 {
-    let xm = 0.5 * (xs[i] + xs[i + 1])
-    let crossings : Array[Double] = []
-    for k = 0; k + 1 < pts.length(); k = k + 1 {
-      let a = pts[k]
-      let b = pts[k + 1]
-      if (a.y - b.y).abs() <= 1.0e-6 {
-        let lo = if a.x < b.x { a.x } else { b.x }
-        let hi = if a.x > b.x { a.x } else { b.x }
-        if xm > lo && xm < hi {
-          crossings.push(a.y)
-        }
-      }
-    }
-    crossings.sort_by(fn(u, v) { u.compare(v) })
-    for iv in merge_crossing_intervals(crossings) {
-      let span = iv.1 - iv.0
-      if span > 1.0e-6 && span < min_w {
-        min_w = span
-      }
-    }
-  }
-  // Horizontal spans across each Y slab
-  for i = 0; i + 1 < ys.length(); i = i + 1 {
-    let ym = 0.5 * (ys[i] + ys[i + 1])
-    let crossings : Array[Double] = []
-    for k = 0; k + 1 < pts.length(); k = k + 1 {
-      let a = pts[k]
-      let b = pts[k + 1]
-      if (a.x - b.x).abs() <= 1.0e-6 {
-        let lo = if a.y < b.y { a.y } else { b.y }
-        let hi = if a.y > b.y { a.y } else { b.y }
-        if ym > lo && ym < hi {
-          crossings.push(a.x)
-        }
-      }
-    }
-    crossings.sort_by(fn(u, v) { u.compare(v) })
-    for iv in merge_crossing_intervals(crossings) {
-      let span = iv.1 - iv.0
-      if span > 1.0e-6 && span < min_w {
-        min_w = span
-      }
-    }
-  }
-  min_w
 }
 
 ///|
@@ -413,86 +403,12 @@ fn bbox_gap(a : BBox, b : BBox) -> (Double, BBox) {
 }
 
 ///|
-fn grid_bounds(
-  bb : BBox,
-  pad : Double,
-  cell_sz : Double,
-) -> (Int32, Int32, Int32, Int32) raise GdsError {
-  let x0 = ((bb.min_x - pad) / cell_sz).floor()
-  let x1 = ((bb.max_x + pad) / cell_sz).floor()
-  let y0 = ((bb.min_y - pad) / cell_sz).floor()
-  let y1 = ((bb.max_y + pad) / cell_sz).floor()
-  if !fits_int32(x0) ||
-    !fits_int32(x1) ||
-    !fits_int32(y0) ||
-    !fits_int32(y1) ||
-    x1 >= 2147483647.0 ||
-    y1 >= 2147483647.0 ||
-    (x1 - x0 + 1.0) * (y1 - y0 + 1.0) > 4096.0 {
-    raise GdsError::InvalidGeometry(
-      "Spatial grid bounds exceed the analysis limit",
-    )
-  }
-  (x0.to_int(), x1.to_int(), y0.to_int(), y1.to_int())
-}
-
-///|
-fn insert_grid(
-  grid : Map[(Int32, Int32), Array[Int32]],
-  idx : Int32,
-  bb : BBox,
-  pad : Double,
-  cell_sz : Double,
-) -> Unit raise GdsError {
-  let (ix0, ix1, iy0, iy1) = grid_bounds(bb, pad, cell_sz)
-  for ix = ix0; ix <= ix1; ix = ix + 1 {
-    for iy = iy0; iy <= iy1; iy = iy + 1 {
-      let key = (ix, iy)
-      match grid.get(key) {
-        Some(arr) => arr.push(idx)
-        None => {
-          if grid.length() >= 250_000 {
-            raise GdsError::InvalidGeometry(
-              "Spatial grid exceeds 250000 occupied buckets",
-            )
-          }
-          grid[key] = [idx]
-        }
-      }
-    }
-  }
-}
-
-///|
-fn query_grid(
-  grid : Map[(Int32, Int32), Array[Int32]],
-  bb : BBox,
-  pad : Double,
-  cell_sz : Double,
-) -> Array[Int32] raise GdsError {
-  let out : Array[Int32] = []
-  let seen : Map[Int32, Bool] = Map([])
-  let (ix0, ix1, iy0, iy1) = grid_bounds(bb, pad, cell_sz)
-  for ix = ix0; ix <= ix1; ix = ix + 1 {
-    for iy = iy0; iy <= iy1; iy = iy + 1 {
-      if grid.get((ix, iy)) is Some(arr) {
-        for cand in arr {
-          if !seen.contains(cand) {
-            seen[cand] = true
-            out.push(cand)
-          }
-        }
-      }
-    }
-  }
-  out
-}
-
-///|
 priv struct MergedDrcItem {
   points : Array[PointF]
   bbox : BBox
   orig_indices : Array[Int32]
+  rectangle : Bool
+  snappable : Bool
 }
 
 ///|
@@ -562,10 +478,16 @@ fn closest_pt_on_seg(p : PointF, a : PointF, b : PointF) -> (Double, PointF) {
 fn poly_edge_distance(
   pts_a : Array[PointF],
   pts_b : Array[PointF],
-) -> (Double, BBox) {
+  threshold : Double,
+  spend : (Int32) -> Unit raise GdsError,
+) -> (Double, BBox) raise GdsError {
   let na = pts_a.length()
   let nb = pts_b.length()
-  let mut best_d = 1.0e30
+  spend(na + nb)
+  let edges = SpatialIndex::new(
+    pts_b.mapi(fn(i, from) { (i, segment_bounds(from, pts_b[(i + 1) % nb])) }),
+  )
+  let mut best_d = threshold
   let mut best_pa = pts_a[0]
   let mut best_pb = pts_b[0]
   for i = 0; i < na; i = i + 1 {
@@ -574,7 +496,9 @@ fn poly_edge_distance(
     if (a1.x - a0.x).abs() <= 1.0e-9 && (a1.y - a0.y).abs() <= 1.0e-9 {
       continue
     }
-    for j = 0; j < nb; j = j + 1 {
+    let candidates = edges.query(segment_bounds(a0, a1), pad=best_d)
+    spend(candidates.length())
+    for j in candidates {
       let b0 = pts_b[j]
       let b1 = pts_b[(j + 1) % nb]
       if (b1.x - b0.x).abs() <= 1.0e-9 && (b1.y - b0.y).abs() <= 1.0e-9 {
@@ -618,7 +542,9 @@ fn rect_enclosed_by_polygon(
   via : BBox,
   outer : Array[PointF],
   margin : Double,
-) -> Bool {
+  spend : (Int32) -> Unit raise GdsError,
+) -> Bool raise GdsError {
+  spend(outer.length())
   let window = BBox::new(
     via.min_x - margin,
     via.min_y - margin,
@@ -631,28 +557,8 @@ fn rect_enclosed_by_polygon(
 }
 
 ///|
-fn drc_grid_size(
-  items : Array[MergedDrcItem],
-  minimum : Double,
-  pad : Double,
-) -> Double {
-  let mut size = minimum
-  for item in items {
-    let b = item.bbox
-    for span in [b.width(), b.height()] {
-      let candidate = (span + pad * 2.0) / 32.0
-      if candidate > size {
-        size = candidate
-      }
-    }
-  }
-  size
-}
-
-///|
 /// Runs configurable Manhattan DRC rules (`MinWidth`, `MinSpacing`, `Enclosure`)
-/// against union-merged flattened geometry of `cell_name`, using a spatial grid
-/// index for pairwise spacing and enclosure lookups.
+/// against union-merged flattened geometry using a packed spatial index.
 ///
 /// ```mbt check
 /// test {
@@ -693,48 +599,61 @@ pub fn check_drc(
       }
     }
   }
-  let merged_by_layer : Map[(Int32, Int32), Array[MergedDrcItem]] = Map([])
+  let merged_by_layer : Map[
+    (Int32, Int32),
+    (Array[MergedDrcItem], SpatialIndex),
+  ] = Map([])
   for key, raws in raw_by_layer {
     let raw_pts : Array[Array[PointF]] = raws.map(fn(r) { r.1 })
-    check_polygon_work(raw_pts)
+    let sources = SpatialIndex::new(raws.mapi(fn(i, r) { (i, r.2) }))
     let merged_pts = union_layer_f(raw_pts)
-    if merged_pts.length().to_int64() * raws.length().to_int64() > 20_000_000L {
-      raise GdsError::InvalidGeometry(
-        "DRC source attribution exceeds the polygon pair limit",
-      )
-    }
     let items : Array[MergedDrcItem] = Array(capacity=merged_pts.length())
+    let indexed : Array[(Int32, BBox)] = []
     for mp in merged_pts {
       if BBox::from_points(mp) is Some(mbb) {
-        let origs : Array[Int32] = []
-        for r in raws {
-          if bboxes_touch_or_overlap(mbb, r.2) {
-            origs.push(r.0)
-          }
-        }
-        items.push({ points: mp, bbox: mbb, orig_indices: origs, })
+        let origs = sources.query(mbb, pad=1.0e-4).map(fn(i) { raws[i].0 })
+        indexed.push((items.length(), mbb))
+        items.push({
+          points: mp,
+          bbox: mbb,
+          orig_indices: origs,
+          rectangle: is_axis_rect_pts(mp, mbb),
+          snappable: try_snap_orth_points(mp) is Some(_),
+        })
       }
     }
-    merged_by_layer[key] = items
+    merged_by_layer[key] = (items, SpatialIndex::new(indexed))
   }
   let violations : Array[DrcViolation] = []
+  let mut work = 0
+  fn spend(count : Int32) -> Unit raise GdsError {
+    work = work + count
+    if work > 8_000_000 {
+      raise GdsError::InvalidGeometry(
+        "DRC exceeds 8000000 geometry candidate checks",
+      )
+    }
+  }
   let approximate_rules : Array[String] = []
   let mut rules_applied = 0
   for rule in rules {
     let key = (rule.layer, rule.datatype)
-    let items = merged_by_layer.get(key).unwrap_or([])
+    guard merged_by_layer.get(key) is Some((items, index)) else { continue }
     if items.is_empty() {
       continue
     }
     rules_applied = rules_applied + 1
     let thresh = rule.threshold_dbu.to_double()
-    let mut approximate = items.any(fn(item) {
-      try_snap_orth_points(item.points) is None
-    })
+    let mut approximate = items.any(fn(item) { !item.snappable })
     match rule.kind {
       MinWidth =>
         for item in items {
-          let w = measure_polygon_min_width(item.points, item.bbox)
+          let w = measure_polygon_min_width(
+            item.points,
+            item.bbox,
+            item.rectangle,
+            spend,
+          )
           if w < thresh - 1.0e-6 {
             violations.push({
               rule_name: rule.rule_name,
@@ -754,16 +673,10 @@ pub fn check_drc(
             })
           }
         }
-      MinSpacing => {
-        let minimum = if thresh > 50.0 { thresh * 2.0 } else { 100.0 }
-        let cell_sz = drc_grid_size(items, minimum, thresh)
-        let grid : Map[(Int32, Int32), Array[Int32]] = Map([])
-        for local_i, item in items {
-          insert_grid(grid, local_i, item.bbox, thresh, cell_sz)
-        }
+      MinSpacing =>
         for i, item_a in items {
-          let is_rect_a = is_axis_rect_pts(item_a.points, item_a.bbox)
-          let cands = query_grid(grid, item_a.bbox, thresh, cell_sz)
+          let cands = index.query(item_a.bbox, pad=thresh)
+          spend(cands.length())
           for j in cands {
             if j <= i {
               continue
@@ -773,11 +686,10 @@ pub fn check_drc(
             if bgap >= thresh - 1.0e-6 {
               continue
             }
-            let (gap, gap_box) = if is_rect_a &&
-              is_axis_rect_pts(item_b.points, item_b.bbox) {
+            let (gap, gap_box) = if item_a.rectangle && item_b.rectangle {
               (bgap, bbox_gbox)
             } else {
-              poly_edge_distance(item_a.points, item_b.points)
+              poly_edge_distance(item_a.points, item_b.points, thresh, spend)
             }
             if gap > 1.0e-6 && gap < thresh - 1.0e-6 {
               let combined_idx : Array[Int32] = item_a.orig_indices.copy()
@@ -805,26 +717,19 @@ pub fn check_drc(
             }
           }
         }
-      }
       Enclosure => {
         let enc_key = (rule.enclosing_layer, rule.enclosing_datatype)
-        let outers = merged_by_layer.get(enc_key).unwrap_or([])
-        let minimum = if thresh > 50.0 { thresh * 4.0 } else { 200.0 }
-        let cell_sz = drc_grid_size(
-          outers,
-          drc_grid_size(items, minimum, thresh),
-          thresh,
-        )
+        let empty = ([], SpatialIndex::new([]))
+        let (outers, outer_index) = merged_by_layer
+          .get(enc_key)
+          .unwrap_or(empty)
         approximate = approximate ||
-          items.any(fn(item) { !is_axis_rect_pts(item.points, item.bbox) }) ||
-          outers.any(fn(item) { try_snap_orth_points(item.points) is None })
-        let grid : Map[(Int32, Int32), Array[Int32]] = Map([])
-        for oi, o_item in outers {
-          insert_grid(grid, oi, o_item.bbox, thresh, cell_sz)
-        }
+          items.any(fn(item) { !item.rectangle }) ||
+          outers.any(fn(item) { !item.snappable })
         for item in items {
           let vb = item.bbox
-          let cands = query_grid(grid, vb, 1.0, cell_sz)
+          let cands = outer_index.query(vb, pad=1.0e-4)
+          spend(cands.length())
           let mut best_margin = 0.0
           let mut passed = false
           for oi in cands {
@@ -834,7 +739,7 @@ pub fn check_drc(
             if !bboxes_touch_or_overlap(vb, ob) {
               continue
             }
-            if is_axis_rect_pts(opts, ob) {
+            if o_item.rectangle {
               let m_l = vb.min_x - ob.min_x
               let m_r = ob.max_x - vb.max_x
               let m_b = vb.min_y - ob.min_y
@@ -856,8 +761,8 @@ pub fn check_drc(
               } else if m > best_margin {
                 best_margin = m
               }
-            } else if rect_enclosed_by_polygon(vb, opts, 0.0) {
-              if rect_enclosed_by_polygon(vb, opts, thresh) {
+            } else if rect_enclosed_by_polygon(vb, opts, 0.0, spend) {
+              if rect_enclosed_by_polygon(vb, opts, thresh, spend) {
                 best_margin = thresh
                 passed = true
                 break
@@ -866,7 +771,7 @@ pub fn check_drc(
               let mut hi = rule.threshold_dbu
               while hi - lo > 1 {
                 let mid = lo + (hi - lo) / 2
-                if rect_enclosed_by_polygon(vb, opts, mid.to_double()) {
+                if rect_enclosed_by_polygon(vb, opts, mid.to_double(), spend) {
                   lo = mid
                 } else {
                   hi = mid

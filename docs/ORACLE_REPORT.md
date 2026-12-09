@@ -1,10 +1,10 @@
 # Bidirectional Cross-Validation Report (`ZSY2221/gdsii` vs Python `gdstk`)
 
-- **Date**: `2026-12-09 02:37:06 UTC`
-- **Module version**: `0.1.2`
-- **External Oracle**: `gdstk 1.0.2` (Python 3.12.10)
+- **Date**: `2026-12-09 14:34:24 UTC`
+- **Module version**: `0.2.0`
+- **External Oracle**: `gdstk 1.0.2` (Python 3.12.12)
 - **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)
-- **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 5/5, Suite C: 16/16, Suite D: 8/8, Suite E: 8/8, 0 errors, 0 panics)
+- **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 5/5, Suite C: 16/16, Suite D: 8/8, Suite E: 8/8, Suite F: 504/504, Suite G: 3/3)
 
 ## Summary Accuracy Metrics
 
@@ -89,9 +89,32 @@
 | `E07_net_extraction_parity` | `0.00e+00` | `0.00e+00` | `RingOsc+NAND2+SRAM` | PASS (wasm-gc == js) |
 | `E08_split_active_no_short` | `—` | `—` | `LEFT, RIGHT, GATE remain separate` | PASS (wasm-gc == js) |
 
-## Reproduction Command
+## Suite F — Arbitrary-edge Boolean and signed sizing
 
-```powershell
+- 84 layout pairs, with 504 operations per engine. Cases cover concavity, shared edges and vertices, rings with holes, keyholes, and positive/negative offset.
+- Maximum absolute area error 8.40342e-05 DBU². Maximum symmetric-difference area 0.000118067 DBU².
+- Both engines return identical contour data. Symmetric difference is the sum of the two directed difference areas on a 1e-6 DBU grid. The topology test compares components and holes after a 32 × precision inset, which removes point-only connections and sub-grid slivers.
+
+## Suite G — SKY130 stream interoperability
+
+| Fixture | Cells | Maximum relative flattened area delta |
+| --- | ---: | ---: |
+| `sky130_fd_sc_hd__inv_1` | 1 | 7.324e-16 |
+| `sky130_fd_sc_hd__nand2_1` | 1 | 1.208e-15 |
+| `pdk_style` | 3 | 1.679e-04 |
+
+The two [pinned SKY130 fixtures](../tools/oracle/fixtures/sky130/SOURCE.md) are byte-verified before testing. The generated layout adds a mirrored, 17° AREF beneath SREFs, PATH cap types 0/1/2/4, GDS properties and coordinates near the signed INT4 limits. The stream comparison retains the original hierarchy through MoonBit re-encoding and checks gdstk's expanded AREF placements to within 0.501 DBU per axis.
+
+## Three-backend stream safety
+
+The five core tests in stream_safety_test.mbt check 50 explicit error cases and every strict prefix of the encoded INV fixture. They feed input one byte at a time and cover truncated headers and bodies, invalid record lengths and data types, misaligned REAL8, invalid UNITS and a 1,200-cell cycle. The stream decoder returns typed GdsError variants, and strict flattening detects CyclicReference.
+
+## Reproduction
+
+```bash
 python -m pip install -r tools/oracle/requirements.txt
 python tools/oracle/oracle_runner.py --write-report
+for target in wasm-gc js native; do
+  moon test --deny-warn --target "$target" stream_safety_test.mbt
+done
 ```

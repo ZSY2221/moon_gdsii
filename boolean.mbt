@@ -185,11 +185,14 @@ fn normalize_intervals(raw : Array[(Int32, Int32)]) -> Array[(Int32, Int32)] {
 ///|
 fn slab_intervals_for_polys(
   polys : Array[Array[Point]],
+  index : SpatialIndex,
   x0 : Int32,
   x1 : Int32,
 ) -> Array[(Int32, Int32)] {
   let raw : Array[(Int32, Int32)] = []
-  for poly in polys {
+  let mid = x0.to_double() * 0.5 + x1.to_double() * 0.5
+  for i in index.query(BBox::new(mid, 0.0, mid, 0.0)) {
+    let poly = polys[i]
     let ys : Array[Int32] = []
     let n = poly.length()
     for i = 0; i < n; i = i + 1 {
@@ -501,6 +504,25 @@ pub fn boolean_op(
 }
 
 ///|
+fn slab_index(polygons : Array[Array[Point]]) -> SpatialIndex {
+  SpatialIndex::new(
+    polygons.mapi(fn(index, points) {
+      let mut left = points[0].x
+      let mut right = left
+      for p in points {
+        if p.x < left {
+          left = p.x
+        }
+        if p.x > right {
+          right = p.x
+        }
+      }
+      (index, BBox::new(left.to_double(), 0.0, right.to_double(), 0.0))
+    }),
+  )
+}
+
+///|
 fn boolean_op_normalized(
   norm_a : Array[Array[Point]],
   norm_b : Array[Array[Point]],
@@ -521,13 +543,15 @@ fn boolean_op_normalized(
   if xs.length() < 2 {
     return []
   }
+  let index_a = slab_index(norm_a)
+  let index_b = slab_index(norm_b)
   let num_slabs = xs.length() - 1
   let slabs : Array[Array[(Int32, Int32)]] = Array(capacity=num_slabs)
   for s = 0; s < num_slabs; s = s + 1 {
     let x0 = xs[s]
     let x1 = xs[s + 1]
-    let ia = slab_intervals_for_polys(norm_a, x0, x1)
-    let ib = slab_intervals_for_polys(norm_b, x0, x1)
+    let ia = slab_intervals_for_polys(norm_a, index_a, x0, x1)
+    let ib = slab_intervals_for_polys(norm_b, index_b, x0, x1)
     slabs.push(interval_op(ia, ib, op))
   }
   let edges : Array[DirEdge] = []

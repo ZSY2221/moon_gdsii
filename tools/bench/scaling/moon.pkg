@@ -1,0 +1,7 @@
+import {
+  "ZSY2221/gdsii",
+  "moonbitlang/core/bench",
+  "moonbitlang/core/env",
+}
+
+pkgtype(kind: "executable")

@@ -81,17 +81,29 @@ pub fn polygon_area(Array[PointF]) -> Double
 
 pub fn polygon_bbox(Array[PointF]) -> BBox?
 
+pub fn region_boolean(Array[Region], Array[Region], BooleanOp, precision? : Double) -> Array[Region] raise GdsError
+
+pub fn region_offset(Array[Region], Double, precision? : Double, miter_limit? : Double) -> Array[Region] raise GdsError
+
 pub fn sample_audit_defects() -> Bytes raise GdsError
+
+pub fn sample_cmos_inv() -> GdsLibrary
 
 pub fn sample_cmos_nand2() -> GdsLibrary
 
 pub fn sample_ring_oscillator() -> GdsLibrary
+
+pub fn sample_spice_sram_4x4() -> GdsLibrary
 
 pub fn sample_sram_4x4() -> GdsLibrary
 
 pub fn scan_chunks(Array[Bytes], (Int32, Record) -> Unit) -> Int32 raise GdsError
 
 pub fn scan_stream_stats(Array[Bytes]) -> StreamStats raise GdsError
+
+pub fn size_layer(GdsLibrary, String, (Int32, Int32), Double, precision? : Double) -> Array[Region] raise GdsError
+
+pub fn to_spice_subckt(GdsLibrary, String, ports? : Array[String]?, pmos_bulk? : String, nmos_bulk? : String, pmos_model? : String, nmos_model? : String) -> String raise GdsError
 
 pub fn top_cells(GdsLibrary) -> Array[String]
 
@@ -562,6 +574,14 @@ pub(all) enum RecordType {
 }
 pub fn RecordType::from_code(Int32) -> Self
 pub fn RecordType::to_code(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub struct Region {
+  outer : Array[PointF]
+  holes : Array[Array[PointF]]
+}
+pub fn Region::area(Self) -> Double
+pub fn Region::new(Array[PointF], holes? : Array[Array[PointF]]) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Severity {

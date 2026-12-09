@@ -1,3 +1,8 @@
 THIRD_PARTY_NOTICES.md text eol=lf
 web/engine/THIRD_PARTY_NOTICES.txt text eol=lf
 web/engine/gdsii_bridge.js text eol=lf
+*.mbt text eol=lf
+*.mbti text eol=lf
+moon.mod text eol=lf
+moon.pkg text eol=lf
+moon.work text eol=lf

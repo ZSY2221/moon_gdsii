@@ -302,7 +302,12 @@ fn cell_report(lib : @gdsii.GdsLibrary, name : String) -> Json {
 }
 
 ///|
-fn inspect_file(path : String, json : Bool) -> Int32 {
+fn inspect_file(
+  path : String,
+  json : Bool,
+  spice : Bool,
+  cell : String?,
+) -> Int32 {
   let bytes = @fs.read_file_to_bytes(path) catch {
     error => {
       print_cli_error(path, @debug.to_string(error), json)
@@ -336,6 +341,33 @@ fn inspect_file(path : String, json : Bool) -> Int32 {
       }
       return 1
     }
+  }
+  if spice {
+    let top = match cell {
+      Some(name) => name
+      None => {
+        guard @gdsii.build_cell_dag(lib).top_cells is [only] else {
+          print_cli_error(
+            path, "SPICE requires --cell NAME when the library does not have one top cell",
+            false,
+          )
+          return 1
+        }
+        only
+      }
+    }
+    let deck = @gdsii.to_spice_subckt(lib, top) catch {
+      error => {
+        print_cli_error(
+          path,
+          "SPICE export failed: " + error.to_string(),
+          false,
+        )
+        return 1
+      }
+    }
+    println(deck.trim_end(chars="\n").to_owned())
+    return 0
   }
   if !json {
     summarize_lib(path, lib)
@@ -397,17 +429,29 @@ fn main {
     1
   }
   let mut path = None
+  let mut cell = None
   let mut json = false
+  let mut spice = false
   let mut options = true
-  let usage = "Usage: gds_cli [--json] [--] FILE.gds (no arguments runs the built-in demo)"
+  let mut expect_cell = false
+  let usage = "Usage: gds_cli [--json | --spice [--cell NAME]] [--] FILE.gds (no arguments runs the built-in demo)"
   for i = prefix; i < argv.length(); i = i + 1 {
     let arg = argv[i]
+    if expect_cell {
+      cell = Some(arg)
+      expect_cell = false
+      continue
+    }
     if options && arg == "--help" {
       println(usage)
       return
     }
     if options && arg == "--json" {
       json = true
+    } else if options && arg == "--spice" {
+      spice = true
+    } else if options && arg == "--cell" && cell is None {
+      expect_cell = true
     } else if options && arg == "--" {
       options = false
     } else if (options && arg.has_prefix("-")) || path is Some(_) {
@@ -417,16 +461,20 @@ fn main {
       path = Some(arg)
     }
   }
+  if expect_cell || (spice && json) || (!spice && cell is Some(_)) {
+    print_cli_error("", usage, json)
+    @env.exit(2)
+  }
   match path {
     Some(file) => {
-      let status = inspect_file(file, json)
+      let status = inspect_file(file, json, spice, cell)
       if status != 0 {
         @env.exit(status)
       }
     }
     None =>
-      if json {
-        print_cli_error("", usage, true)
+      if json || spice {
+        print_cli_error("", usage, json)
         @env.exit(2)
       } else {
         run_demo()

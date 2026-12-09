@@ -1317,6 +1317,88 @@ fn parse_poly_list_json(
 }
 
 ///|
+fn decode_region_ring(
+  json : Json,
+) -> Array[@gdsii.PointF] raise @gdsii.GdsError {
+  guard json is Array(points) else {
+    raise @gdsii.InvalidGeometry("Expected a region ring")
+  }
+  let result : Array[@gdsii.PointF] = []
+  for point in points {
+    guard point is Array([Number(x, ..), Number(y, ..)]) else {
+      raise @gdsii.InvalidGeometry("Expected a pair of DBU coordinates")
+    }
+    result.push(@gdsii.PointF::new(x, y))
+  }
+  result
+}
+
+///|
+fn decode_regions(json : Json) -> Array[@gdsii.Region] raise @gdsii.GdsError {
+  guard json is Array(items) else {
+    raise @gdsii.InvalidGeometry("Expected a list of regions")
+  }
+  let regions : Array[@gdsii.Region] = []
+  for item in items {
+    guard item is Object(fields) && fields.get("outer") is Some(outer) else {
+      raise @gdsii.InvalidGeometry("Region requires an outer ring")
+    }
+    let holes : Array[Array[@gdsii.PointF]] = []
+    if fields.get("holes") is Some(Array(rings)) {
+      for ring in rings {
+        holes.push(decode_region_ring(ring))
+      }
+    }
+    regions.push(@gdsii.Region::new(decode_region_ring(outer), holes~))
+  }
+  regions
+}
+
+///|
+fn run_region_command(raw : Bytes) -> Int32 raise Error {
+  guard @json.parse(@utf8.decode_lossy(raw[:])) is Object(request) else {
+    raise @gdsii.InvalidGeometry("Expected a region request")
+  }
+  let a = decode_regions(request.get("a").unwrap_or(Json::array([])))
+  let b = decode_regions(request.get("b").unwrap_or(Json::array([])))
+  let precision = json_double_or(request, "precision", 1.0e-6)
+  let regions = match json_str_or(request, "op", "or") {
+    "or" => @gdsii.region_boolean(a, b, Union, precision~)
+    "and" => @gdsii.region_boolean(a, b, Intersection, precision~)
+    "not" => @gdsii.region_boolean(a, b, Difference, precision~)
+    "xor" => @gdsii.region_boolean(a, b, Xor, precision~)
+    "offset" =>
+      @gdsii.region_offset(
+        a,
+        json_double_or(request, "distance", 0.0),
+        precision~,
+        miter_limit=json_double_or(request, "miter_limit", 2.0),
+      )
+    _ => raise @gdsii.InvalidGeometry("Unknown region operation")
+  }
+  let sb = StringBuilder::StringBuilder(capacity=1024)
+  sb.write_string("{\"ok\":true,\"regions\":[")
+  for i, region in regions {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string("{\"outer\":")
+    write_points_f_json(sb, region.outer)
+    sb.write_string(",\"holes\":[")
+    for j, hole in region.holes {
+      if j > 0 {
+        sb.write_char(',')
+      }
+      write_points_f_json(sb, hole)
+    }
+    sb.write_string("]}")
+  }
+  sb.write_string("]}")
+  set_out_str(sb.to_string())
+  0
+}
+
+///|
 fn err_json(msg : String) -> Int32 {
   let sb = StringBuilder::StringBuilder()
   sb.write_string("{\"ok\":false,\"error\":")
@@ -1331,7 +1413,7 @@ fn err_json(msg : String) -> Int32 {
 /// - `cmd == 1`: decode `.gds` in `in_bytes` -> JSON summary + cells + DAG + audit
 /// - `cmd == 2`: flatten cell `arg0` (max_depth=`arg1`, allow_dangling/break_cycles=`arg2 != 0`) -> JSON
 /// - `cmd == 3`: encode JSON library in `in_bytes` -> raw `.gds` bytes
-/// - `cmd == 4`: generate built-in IC sample (`arg0` = 0: NAND2, 1: SRAM4x4, 2: Defects, 3: RingOsc) -> `.gds`
+/// - `cmd == 4`: generate built-in IC sample (`arg0` = 0: NAND2, 1: SRAM4x4, 2: Defects, 3: RingOsc, 4: INV, 5: 6T SRAM) -> `.gds`
 /// - `cmd == 5`: re-export filtered/flattened `.gds` (`[4B json_len][json][gds_bytes]`) -> `.gds`
 /// - `cmd == 6`: `audit_bytes(in_bytes, grid_dbu=arg0)` -> JSON `AuditReport`
 /// - `cmd == 7`: `analyze_density` for cell index `arg0` (`tile_cols=arg1`, `tile_rows=arg2`) -> JSON
@@ -1344,6 +1426,7 @@ fn err_json(msg : String) -> Int32 {
 /// - Command 14 opens a retained layout session and returns the library summary.
 /// - Command 15 clears that session. Add 100 to analysis and export command IDs
 ///   to reuse it. Existing commands continue to take explicit bytes.
+/// - Command 16 accepts explicit regions with holes and returns Boolean or sizing results.
 #export_name("run_cmd")
 pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
   let raw = Bytes::from_array(in_bytes)
@@ -1446,6 +1529,8 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
           1 => @gdsii.encode_library(@gdsii.sample_sram_4x4())
           2 => @gdsii.sample_audit_defects()
           3 => @gdsii.encode_library(@gdsii.sample_ring_oscillator())
+          4 => @gdsii.encode_library(@gdsii.sample_cmos_inv())
+          5 => @gdsii.encode_library(@gdsii.sample_spice_sram_4x4())
           _ => raise @gdsii.InvalidGeometry("Unknown sample index")
         },
       ) catch {
@@ -1803,6 +1888,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
         _ => err_json("Invalid JSON boolean request")
       }
     }
+    16 => run_region_command(raw) catch { e => err_json(e.to_string()) }
     _ => err_json("Unknown bridge command " + cmd.to_string())
   }
 }

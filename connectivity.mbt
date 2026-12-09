@@ -121,15 +121,23 @@ fn dsu_find(parent : Array[Int32], x : Int32) -> Int32 {
 }
 
 ///|
-fn dsu_union(parent : Array[Int32], a : Int32, b : Int32) -> Unit {
+fn dsu_union(
+  parent : Array[Int32],
+  sizes : Array[Int32],
+  a : Int32,
+  b : Int32,
+) -> Unit {
   let ra = dsu_find(parent, a)
   let rb = dsu_find(parent, b)
   if ra != rb {
-    if ra < rb {
-      parent[rb] = ra
+    let (larger, smaller) = if sizes[ra] > sizes[rb] ||
+      (sizes[ra] == sizes[rb] && ra < rb) {
+      (ra, rb)
     } else {
-      parent[ra] = rb
+      (rb, ra)
     }
+    parent[smaller] = larger
+    sizes[larger] = sizes[larger] + sizes[smaller]
   }
 }
 
@@ -242,7 +250,7 @@ fn pad_three_digits(n : Int32) -> String {
 }
 
 ///|
-/// Extracts physical electrical nets from `cell_name` using spatial grid indexing
+/// Extracts physical electrical nets from `cell_name` using a packed spatial index
 /// and Disjoint Set Union (DSU), automatically splitting Active diffusion by
 /// Polysilicon gates (`Active \ Poly`) and binding conductive `TEXT` labels.
 ///
@@ -266,17 +274,26 @@ pub fn extract_nets(
     cell_name,
     options=FlattenOptions::new(allow_dangling=true, break_cycles=true),
   )
+  extract_flat_connectivity(flat, cell_name, rules, include_floating=false).report
+}
+
+///|
+priv struct PhysicalConnectivity {
+  report : NetlistReport
+  nodes : Array[ConnNode]
+  node_to_net : Array[Int32]
+  indexes : Map[(Int32, Int32), SpatialIndex]
+}
+
+///|
+fn extract_flat_connectivity(
+  flat : FlattenedCell,
+  cell_name : String,
+  rules : Array[StackConnectRule],
+  include_floating~ : Bool,
+) -> PhysicalConnectivity raise GdsError {
   let n_flat = flat.polygons.length()
   let poly_to_net : Array[Int32] = Array::make(n_flat, -1)
-  if n_flat == 0 {
-    return {
-      cell_name,
-      net_count: 0,
-      nets: [],
-      poly_to_net,
-      incomplete_diffusion: false,
-    }
-  }
   let via_set : Map[(Int32, Int32), Bool] = Map([])
   let cond_set : Map[(Int32, Int32), Bool] = Map([])
   for r in rules {
@@ -323,27 +340,27 @@ pub fn extract_nets(
       try_snap_orth_points(points) is None
     })
     let supported_active : Array[Array[PointF]] = []
-    if active_raw.length().to_int64() * unsnappable_poly.length().to_int64() >
-      1_000_000L {
-      raise GdsError::InvalidGeometry(
-        "Connectivity exceeds the diffusion candidate limit",
-      )
-    }
+    let unaligned_index = SpatialIndex::new(
+      unsnappable_poly
+      .mapi(fn(i, points) { (i, polygon_bbox(points)) })
+      .filter_map(fn(entry) {
+        match entry.1 {
+          Some(b) => Some((entry.0, b))
+          None => None
+        }
+      }),
+    )
     for points in active_raw {
       if try_snap_orth_points(points) is None ||
-        unsnappable_poly.any(fn(gate) {
-          match (polygon_bbox(points), polygon_bbox(gate)) {
-            (Some(a), Some(b)) => bboxes_touch_or_overlap(a, b)
-            _ => false
-          }
-        }) {
+        (
+          polygon_bbox(points) is Some(b) &&
+          !unaligned_index.query(b, pad=1.0e-4).is_empty()
+        ) {
         incomplete_diffusion = true
       } else {
         supported_active.push(points)
       }
     }
-    check_polygon_work(supported_active)
-    check_polygon_work(poly_raw)
     let diff_islands = boolean_sub_f(supported_active, poly_raw)
     for island in diff_islands {
       if BBox::from_points(island) is Some(bb) {
@@ -358,106 +375,75 @@ pub fn extract_nets(
       }
     }
   }
-  if nodes.is_empty() {
-    return {
-      cell_name,
-      net_count: 0,
-      nets: [],
-      poly_to_net,
-      incomplete_diffusion,
-    }
-  }
-  let chip_span = match flat.bbox {
-    Some(cb) => if cb.width() > cb.height() { cb.width() } else { cb.height() }
-    None => 1000.0
-  }
-  let cell_sz = if chip_span / 32.0 > 250.0 { chip_span / 32.0 } else { 250.0 }
-  let by_layer_grid : Map[
-    (Int32, Int32),
-    (Array[Int32], Map[(Int32, Int32), Array[Int32]]),
-  ] = Map([])
+  let by_layer : Map[(Int32, Int32), Array[(Int32, BBox)]] = Map([])
+  let by_layer_num : Map[Int32, Array[(Int32, BBox)]] = Map([])
   for ni, nd in nodes {
     let key = (nd.layer, nd.datatype)
-    let (arr, grid) = match by_layer_grid.get(key) {
-      Some(pair) => pair
-      None => {
-        let a : Array[Int32] = []
-        let g : Map[(Int32, Int32), Array[Int32]] = Map([])
-        by_layer_grid[key] = (a, g)
-        (a, g)
-      }
+    let entry = (ni, nd.bbox)
+    match by_layer.get(key) {
+      Some(entries) => entries.push(entry)
+      None => by_layer[key] = [entry]
     }
-    arr.push(ni)
-    insert_grid(grid, ni, nd.bbox, 1.0, cell_sz)
+    match by_layer_num.get(nd.layer) {
+      Some(entries) => entries.push(entry)
+      None => by_layer_num[nd.layer] = [entry]
+    }
+  }
+  let indexes : Map[(Int32, Int32), SpatialIndex] = Map([])
+  for key, entries in by_layer {
+    indexes[key] = SpatialIndex::new(entries)
   }
   let parent : Array[Int32] = Array::makei(nodes.length(), fn(i) { i })
-  // 1. Merge touching/overlapping polygons on the same conductive layer
-  for _, pair in by_layer_grid {
-    let (arr, grid) = pair
-    for ni in arr {
-      let nd_a = nodes[ni]
-      let cands = query_grid(grid, nd_a.bbox, 1.0, cell_sz)
-      for nj in cands {
-        if nj <= ni {
-          continue
-        }
-        let nd_b = nodes[nj]
-        if polygons_touch_or_overlap(
-            nd_a.points,
-            nd_a.bbox,
-            nd_b.points,
-            nd_b.bbox,
-          ) {
-          dsu_union(parent, ni, nj)
+  let sizes : Array[Int32] = Array::make(nodes.length(), 1)
+  let mut candidates = 0
+  fn join(a : Int32, b : Int32) -> Unit raise GdsError {
+    if dsu_find(parent, a) == dsu_find(parent, b) {
+      return
+    }
+    candidates = candidates + 1
+    if candidates > 8_000_000 {
+      raise GdsError::InvalidGeometry(
+        "Connectivity exceeds 8000000 distinct candidate checks",
+      )
+    }
+    let first = nodes[a]
+    let second = nodes[b]
+    if polygons_touch_or_overlap(
+        first.points,
+        first.bbox,
+        second.points,
+        second.bbox,
+      ) {
+      dsu_union(parent, sizes, a, b)
+    }
+  }
+  for key, entries in by_layer {
+    let index = indexes[key]
+    for entry in entries {
+      for nb in index.query(entry.1, pad=1.0e-4) {
+        if nb > entry.0 {
+          join(entry.0, nb)
         }
       }
     }
   }
-  // 2. Merge across via rules (via <-> lower and via <-> upper)
   for rule in rules {
     let vk = (rule.via_layer, rule.via_datatype)
-    let lk = (rule.lower_layer, rule.lower_datatype)
-    let uk = (rule.upper_layer, rule.upper_datatype)
-    let vias = match by_layer_grid.get(vk) {
-      Some(p) => p.0
-      None => []
-    }
-    if vias.is_empty() {
-      continue
-    }
-    let lower_grid_opt = by_layer_grid.get(lk)
-    let upper_grid_opt = by_layer_grid.get(uk)
-    for vi in vias {
-      let vnd = nodes[vi]
-      if lower_grid_opt is Some((_, lgrid)) {
-        for li in query_grid(lgrid, vnd.bbox, 1.0, cell_sz) {
-          let lnd = nodes[li]
-          if polygons_touch_or_overlap(
-              vnd.points,
-              vnd.bbox,
-              lnd.points,
-              lnd.bbox,
-            ) {
-            dsu_union(parent, vi, li)
-          }
-        }
-      }
-      if upper_grid_opt is Some((_, ugrid)) {
-        for ui in query_grid(ugrid, vnd.bbox, 1.0, cell_sz) {
-          let und = nodes[ui]
-          if polygons_touch_or_overlap(
-              vnd.points,
-              vnd.bbox,
-              und.points,
-              und.bbox,
-            ) {
-            dsu_union(parent, vi, ui)
-          }
+    let vias = by_layer.get(vk).unwrap_or([])
+    for
+      key in [
+        (rule.lower_layer, rule.lower_datatype),
+        (rule.upper_layer, rule.upper_datatype),
+      ] {
+      guard indexes.get(key) is Some(index) else { continue }
+      for entry in vias {
+        for contact in index.query(entry.1, pad=1.0e-4) {
+          join(entry.0, contact)
         }
       }
     }
   }
-  // 3. Group DSU components and filter out uncontacted floating diffusion islands
+  // The viewer omits floating diffusion. Circuits retain it as internal nodes.
   let comp_nodes : Map[Int32, Array[Int32]] = Map([])
   let roots_order : Array[Int32] = []
   for ni = 0; ni < nodes.length(); ni = ni + 1 {
@@ -473,37 +459,20 @@ pub fn extract_nets(
   let valid_roots : Array[Int32] = []
   for r in roots_order {
     let members = comp_nodes.get(r).unwrap_or([])
-    let mut has_real_poly = false
-    for ni in members {
-      if nodes[ni].orig_poly_idx >= 0 {
-        has_real_poly = true
-        break
-      }
-    }
-    if has_real_poly {
+    if include_floating || members.any(fn(i) { nodes[i].orig_poly_idx >= 0 }) {
       valid_roots.push(r)
     }
   }
-  if valid_roots.is_empty() {
-    return {
-      cell_name,
-      net_count: 0,
-      nets: [],
-      poly_to_net,
-      incomplete_diffusion,
-    }
-  }
   // 4. Bind TEXT labels by layer & proximity
-  let nodes_by_layer_num : Map[Int32, Array[Int32]] = Map([])
-  for ni, nd in nodes {
-    match nodes_by_layer_num.get(nd.layer) {
-      Some(arr) => arr.push(ni)
-      None => nodes_by_layer_num[nd.layer] = [ni]
-    }
+  let label_indexes : Map[Int32, SpatialIndex] = Map([])
+  for layer, entries in by_layer_num {
+    label_indexes[layer] = SpatialIndex::new(entries)
   }
   let comp_labels : Map[Int32, Array[String]] = Map([])
   for tx in flat.texts {
-    let cands = nodes_by_layer_num.get(tx.layer).unwrap_or([])
+    guard label_indexes.get(tx.layer) is Some(index) else { continue }
+    let p = tx.position
+    let cands = index.query(BBox::new(p.x, p.y, p.x, p.y), pad=1.0)
     for ni in cands {
       let nd = nodes[ni]
       if point_near_polygon(tx.position, nd.points, nd.bbox, 1.0) {
@@ -590,7 +559,9 @@ pub fn extract_nets(
     final_name_by_root[r] = "NET_" + pad_three_digits(idx + 1)
   }
   // Build ExtractedNet drafts and sort deterministically
-  let draft_nets : Array[ExtractedNet] = Array(capacity=valid_roots.length())
+  let draft_nets : Array[(Int32, ExtractedNet)] = Array(
+    capacity=valid_roots.length(),
+  )
   for r in valid_roots {
     let members = comp_nodes.get(r).unwrap_or([])
     let pidxs : Array[Int32] = []
@@ -620,17 +591,24 @@ pub fn extract_nets(
     })
     let lbls = comp_labels.get(r).unwrap_or([]).copy()
     lbls.sort()
-    draft_nets.push({
-      id: 0,
-      name: final_name_by_root.get(r).unwrap_or("NET"),
-      labels: lbls,
-      poly_indices: pidxs,
-      layers,
-      via_count: via_cnt,
-      bbox: comp_bboxes.get(r).unwrap(),
-    })
+    draft_nets.push(
+      (
+        r,
+        {
+          id: 0,
+          name: final_name_by_root.get(r).unwrap_or("NET"),
+          labels: lbls,
+          poly_indices: pidxs,
+          layers,
+          via_count: via_cnt,
+          bbox: comp_bboxes.get(r).unwrap(),
+        },
+      ),
+    )
   }
-  draft_nets.sort_by(fn(a, b) {
+  draft_nets.sort_by(fn(left, right) {
+    let a = left.1
+    let b = right.1
     let a_named = !a.labels.is_empty()
     let b_named = !b.labels.is_empty()
     if a_named != b_named {
@@ -648,7 +626,20 @@ pub fn extract_nets(
     }
   })
   let final_nets : Array[ExtractedNet] = Array(capacity=draft_nets.length())
-  for id, net in draft_nets {
+  let node_to_net = Array::make(
+    if include_floating {
+      nodes.length()
+    } else {
+      0
+    },
+    -1,
+  )
+  for id, (root, net) in draft_nets {
+    if include_floating {
+      for node in comp_nodes[root] {
+        node_to_net[node] = id
+      }
+    }
     for pidx in net.poly_indices {
       if pidx >= 0 && pidx < poly_to_net.length() {
         poly_to_net[pidx] = id
@@ -665,11 +656,16 @@ pub fn extract_nets(
     })
   }
   {
-    cell_name,
-    net_count: final_nets.length(),
-    nets: final_nets,
-    poly_to_net,
-    incomplete_diffusion,
+    report: {
+      cell_name,
+      net_count: final_nets.length(),
+      nets: final_nets,
+      poly_to_net,
+      incomplete_diffusion,
+    },
+    nodes,
+    node_to_net,
+    indexes,
   }
 }
 
@@ -789,6 +785,17 @@ pub fn extract_mos_gates(
     cell_name,
     options=FlattenOptions::new(allow_dangling=true, break_cycles=true),
   )
+  recognize_mos_flat(flat, cell_name, active_layer, poly_layer, nwell_layer)
+}
+
+///|
+fn recognize_mos_flat(
+  flat : FlattenedCell,
+  cell_name : String,
+  active_layer : (Int32, Int32),
+  poly_layer : (Int32, Int32),
+  nwell_layer : (Int32, Int32),
+) -> MosReport raise GdsError {
   let active_polys : Array[Array[PointF]] = []
   let poly_polys : Array[(Array[PointF], BBox)] = []
   let nwell_polys : Array[(Array[PointF], BBox)] = []
@@ -818,8 +825,6 @@ pub fn extract_mos_gates(
     }
   }
   let poly_raw = poly_polys.map(fn(x) { x.0 })
-  check_polygon_work(active_polys)
-  check_polygon_work(poly_raw)
   let gate_geoms : Array[(Array[PointF], (Double, Double)?)] = boolean_and_f(
     active_polys, poly_raw,
   ).map(fn(points) { (points, None) })
@@ -828,7 +833,14 @@ pub fn extract_mos_gates(
   let candidates = poly_polys.map(fn(item) {
     (item.0, item.1, try_snap_orth_points(item.0) is Some(_))
   })
+  let poly_index = SpatialIndex::new(
+    poly_polys.mapi(fn(i, item) { (i, item.1) }),
+  )
+  let nwell_index = SpatialIndex::new(
+    nwell_polys.mapi(fn(i, item) { (i, item.1) }),
+  )
   let has_unaligned_poly = candidates.any(fn(item) { !item.2 })
+  let rotated_by_origin : Map[(Double, Double), Array[Array[PointF]]] = Map([])
   let mut candidate_tests = 0
   for active in active_polys {
     let aligned = try_snap_orth_points(active) is Some(_)
@@ -836,7 +848,8 @@ pub fn extract_mos_gates(
       continue
     }
     guard polygon_bbox(active) is Some(active_box) else { continue }
-    for poly in candidates {
+    for i in poly_index.query(active_box, pad=1.0e-4) {
+      let poly = candidates[i]
       candidate_tests = candidate_tests + 1
       if candidate_tests > 1_000_000 {
         raise GdsError::InvalidGeometry(
@@ -849,15 +862,25 @@ pub fn extract_mos_gates(
       match oriented_channel(active, poly.0) {
         Some((points, w, l)) =>
           if !points.is_empty() {
-            let repeated = gate_geoms.any(fn(existing) {
-              existing.1 is Some(_) &&
+            let bb = polygon_bbox(points).unwrap()
+            let key = ((bb.min_x * 1.0e6).round(), (bb.min_y * 1.0e6).round())
+            let prior = match rotated_by_origin.get(key) {
+              Some(channels) => channels
+              None => {
+                let channels : Array[Array[PointF]] = []
+                rotated_by_origin[key] = channels
+                channels
+              }
+            }
+            let repeated = prior.any(fn(existing) {
               points.all(fn(p) {
-                existing.0.any(fn(q) {
+                existing.any(fn(q) {
                   (p.x - q.x).abs() <= 1.0e-6 && (p.y - q.y).abs() <= 1.0e-6
                 })
               })
             })
             if !repeated {
+              prior.push(points)
               gate_geoms.push((points, Some((w, l))))
               rotated_channel_estimates = true
             }
@@ -879,7 +902,9 @@ pub fn extract_mos_gates(
       0.5 * (bb.min_y + bb.max_y),
     )
     let mut in_nwell = false
-    for nw in nwell_polys {
+    let at_center = BBox::new(center.x, center.y, center.x, center.y)
+    for i in nwell_index.query(at_center) {
+      let nw = nwell_polys[i]
       if nw.1.contains(center) && point_in_or_on_polygon(center, nw.0) {
         in_nwell = true
         break
@@ -895,7 +920,8 @@ pub fn extract_mos_gates(
     // Determine gate orientation (vertical Poly -> L = width, W = height; horizontal Poly -> L = height, W = width)
     let mut poly_vertical = false
     let mut poly_horizontal = false
-    for pp in poly_polys {
+    for i in poly_index.query(at_center) {
+      let pp = poly_polys[i]
       if pp.1.contains(center) && point_in_or_on_polygon(center, pp.0) {
         if pp.1.min_y < bb.min_y - 1.0e-4 || pp.1.max_y > bb.max_y + 1.0e-4 {
           poly_vertical = true

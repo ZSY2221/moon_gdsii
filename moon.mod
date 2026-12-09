@@ -1,6 +1,6 @@
 name = "ZSY2221/gdsii"
 
-version = "0.1.2"
+version = "0.2.0"
 
 readme = "README.md"
 
@@ -20,4 +20,4 @@ keywords = [
 
 preferred_target = "wasm-gc"
 
-description = "Pure MoonBit Calma GDSII v6.0 IC physical layout streaming codec, hierarchy flattener, tapeout conformance auditor, and pattern density analyzer."
+description = "Pure MoonBit GDSII codec and IC layout engine with hierarchy, polygon sizing, DRC, connectivity, and SPICE export."

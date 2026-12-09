@@ -107,12 +107,17 @@ class MoonGdsEngine {
   }
 }
 
+const NO_INPUT = new Uint8Array(0);
+
 const state = {
   engine: null,
   theme: "dark",
-  rawGds: new Uint8Array(0),
+  inputSize: 0,
+  busy: false,
   lib: null,
-  selectedCellIdx: 0,
+  selectedCellIdx: -1,
+  loadError: "",
+  analysisErrors: [],
   flattenOn: true,
   viewMode: "2d", // "2d" | "25d" | "cmp"
   tool: "select", // "select" | "ruler"
@@ -208,6 +213,8 @@ const els = {
   scaleLabel: document.getElementById("scale-label"),
   cursorCoords: document.getElementById("cursor-coords"),
   viewportMeta: document.getElementById("viewport-meta"),
+  operationStatus: document.getElementById("operation-status"),
+  busyStatus: document.getElementById("busy-status"),
   perfTiming: document.getElementById("perf-timing"),
   fillOpacity: document.getElementById("fill-opacity"),
   fillOpacityVal: document.getElementById("fill-opacity-val"),
@@ -279,8 +286,43 @@ function screenToWorld(sx, sy, w, h) {
   };
 }
 
+function micronsPerDbu() {
+  return (state.lib?.meters_per_dbu ?? 1e-9) * 1e6;
+}
+
+function textElement(tag, className, value) {
+  const el = document.createElement(tag);
+  el.className = className;
+  el.textContent = value;
+  return el;
+}
+
+function showOperationStatus(message = "") {
+  els.operationStatus.textContent = message;
+  els.operationStatus.classList.toggle("hidden", !message);
+}
+
+async function runBusy(label, work) {
+  if (state.busy) return;
+  state.busy = true;
+  els.dropZone.setAttribute("aria-busy", "true");
+  els.busyStatus.textContent = label;
+  els.busyStatus.classList.remove("hidden");
+  try {
+    // Let the status paint before calling the synchronous analysis engine.
+    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    await work();
+  } catch (error) {
+    showOperationStatus(label + "失败 · " + (error.message || String(error)));
+  } finally {
+    state.busy = false;
+    els.dropZone.setAttribute("aria-busy", "false");
+    els.busyStatus.classList.add("hidden");
+  }
+}
+
 function formatPhysical(dbuVal) {
-  const uu = state.lib ? state.lib.user_unit_per_dbu : 0.001;
+  const uu = micronsPerDbu();
   const um = dbuVal * uu;
   if (Math.abs(um) > 0 && Math.abs(um) < 0.05) {
     return `${(um * 1000).toFixed(1)} nm`;
@@ -320,8 +362,8 @@ function fitToView(animate = false) {
 
 function computeVisibleBBox() {
   if (state.flatData && state.flatData.bbox) return state.flatData.bbox;
-  if (!state.lib || !state.lib.cells.length) return null;
-  const cell = state.lib.cells[state.selectedCellIdx];
+  const cell = state.lib?.cells[state.selectedCellIdx];
+  if (!cell) return null;
   let bb = null;
   for (const el of cell.elements) {
     const pts = el.points || (el.origin ? [el.origin] : []);
@@ -355,7 +397,7 @@ function flyToBBox(bb, label, drcDetails = null) {
   const rect = els.canvas.getBoundingClientRect();
   const w = Math.max(120, rect.width);
   const h = Math.max(120, rect.height);
-  const uu = state.lib ? state.lib.user_unit_per_dbu : 0.001;
+  const uu = micronsPerDbu();
   const minContextDbu = 1.8 / Math.max(1e-6, uu);
   const boxSpan = Math.max(bb.max_x - bb.min_x, bb.max_y - bb.min_y);
   const span = Math.max(boxSpan * 5.5, minContextDbu);
@@ -380,14 +422,15 @@ function flyToBBox(bb, label, drcDetails = null) {
 }
 
 function polygonAreaDbu2(pts) {
-  if (!pts || pts.length < 3) return 0;
+  if (pts.length < 3) return 0;
+  const [x0, y0] = pts[0];
   let sum = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const a = pts[i];
-    const b = pts[(i + 1) % pts.length];
-    sum += a[0] * b[1] - b[0] * a[1];
+  for (let i = 1; i + 1 < pts.length; i++) {
+    const [ax, ay] = pts[i];
+    const [bx, by] = pts[i + 1];
+    sum += (ax - x0) * (by - y0) - (bx - x0) * (ay - y0);
   }
-  return Math.abs(sum) * 0.5;
+  return Math.abs(sum) / 2;
 }
 
 function pointInPoly(x, y, pts) {
@@ -427,7 +470,7 @@ function showPolygonCard(idx) {
   }
   const p = state.flatData.polygons[idx];
   const meta = getLayerMeta(p.layer, p.datatype);
-  const uu = state.lib ? state.lib.user_unit_per_dbu : 0.001;
+  const uu = micronsPerDbu();
   const areaDbu = polygonAreaDbu2(p.points);
   const areaUm = areaDbu * uu * uu;
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -438,13 +481,17 @@ function showPolygonCard(idx) {
     if (pt[1] > maxY) maxY = pt[1];
   }
   els.icTitle.textContent = `${meta.name} (${p.layer}:${p.datatype})`;
-  els.icBody.innerHTML = `
-    <span class="ic-k">来源单元</span><span class="ic-v">${p.source_cell}</span>
-    <span class="ic-k">顶点数</span><span class="ic-v">${p.points.length}</span>
-    <span class="ic-k">面积</span><span class="ic-v">${areaUm.toFixed(4)} µm²</span>
-    <span class="ic-k">宽 × 高</span><span class="ic-v">${formatPhysical(maxX - minX)} × ${formatPhysical(maxY - minY)}</span>
-    <span class="ic-k">包围盒</span><span class="ic-v">[${Math.round(minX)},${Math.round(minY)}]–[${Math.round(maxX)},${Math.round(maxY)}]</span>
-  `;
+  const fields = [
+    ["来源单元", p.source_cell],
+    ["顶点数", p.points.length],
+    ["面积", `${areaUm.toFixed(4)} µm²`],
+    ["宽 × 高", `${formatPhysical(maxX - minX)} × ${formatPhysical(maxY - minY)}`],
+    ["包围盒", `[${Math.round(minX)},${Math.round(minY)}]–[${Math.round(maxX)},${Math.round(maxY)}]`],
+  ];
+  els.icBody.replaceChildren(...fields.flatMap(([label, value]) => [
+    textElement("span", "ic-k", label),
+    textElement("span", "ic-v", value),
+  ]));
   const netId = state.netlist && state.netlist.poly_to_net ? state.netlist.poly_to_net[idx] : -1;
   if (netId >= 0 && state.netlist.nets[netId]) {
     const net = state.netlist.nets[netId];
@@ -705,7 +752,7 @@ function draw2DOrCmp(ctx, w, h) {
   }
 
   // Hierarchy instance bounding boxes when Flattened overlay is toggled off
-  if (!state.flattenOn && state.lib) {
+  if (!state.flattenOn && state.lib?.cells[state.selectedCellIdx]) {
     const cell = state.lib.cells[state.selectedCellIdx];
     ctx.save();
     ctx.setLineDash([5, 4]);
@@ -1134,7 +1181,7 @@ function draw25DStack(ctx, w, h) {
 
 function updateScaleBar() {
   const targetPx = 76;
-  const uu = state.lib ? state.lib.user_unit_per_dbu : 0.001;
+  const uu = micronsPerDbu();
   const activeScale = state.viewMode === "25d" ? state.cam3d.scale : state.cam.scale;
   const rawUm = (targetPx / Math.max(1e-6, activeScale)) * uu;
   const pow = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, rawUm))));
@@ -1233,51 +1280,36 @@ function buildHierarchyNodes() {
   }
 
   const rows = [];
-  const visitedPath = new Set();
   const placed = new Set();
-
-  function walk(name, depth, missing = false) {
-    if (missing) {
-      rows.push({ name, idx: -1, depth, top: false, defect: "MISSING" });
-      return;
-    }
-    const entry = byName.get(name);
-    if (!entry) return;
-    placed.add(name);
-    const inCyc = cycleSet.has(name);
-    rows.push({
-      name,
-      idx: entry.idx,
-      depth,
-      top: state.lib.top_cells.includes(name),
-      defect: inCyc ? "CYCLE" : "",
-    });
-    if (visitedPath.has(name) || depth > 5) return;
-    visitedPath.add(name);
-    const children = [];
-    for (const el of entry.cell.elements) {
-      if ((el.kind === "sref" || el.kind === "aref") && !children.includes(el.sname)) {
-        children.push(el.sname);
+  const top = new Set(state.lib.top_cells);
+  const roots = [...state.lib.top_cells, ...byName.keys()];
+  for (const root of roots) {
+    const pending = [{ name: root, depth: 0 }];
+    while (pending.length) {
+      const { name, depth } = pending.pop();
+      const entry = byName.get(name);
+      if (!entry) {
+        rows.push({ name, idx: -1, depth, top: false, defect: "MISSING" });
+        continue;
       }
+      if (placed.has(name)) continue;
+      placed.add(name);
+      rows.push({ name, idx: entry.idx, depth, top: top.has(name), defect: cycleSet.has(name) ? "CYCLE" : "" });
+      if (depth >= 6) continue;
+      const children = new Set();
+      for (const el of entry.cell.elements) {
+        if (el.kind === "sref" || el.kind === "aref") children.add(el.sname);
+      }
+      for (const child of [...children].reverse()) pending.push({ name: child, depth: depth + 1 });
     }
-    for (const ch of children) {
-      walk(ch, depth + 1, !byName.has(ch));
-    }
-    visitedPath.delete(name);
-  }
-
-  const roots = state.lib.top_cells.length ? state.lib.top_cells : state.lib.cells.map((c) => c.name);
-  for (const r of roots) walk(r, 0, false);
-  for (const c of state.lib.cells) {
-    if (!placed.has(c.name)) walk(c.name, 0, false);
   }
   return rows;
 }
 
 function renderCells() {
   els.cellList.innerHTML = "";
+  els.cellCount.textContent = `${state.lib?.cells.length ?? 0}`;
   if (!state.lib) return;
-  els.cellCount.textContent = `${state.lib.cells.length}`;
   const nodes = buildHierarchyNodes();
   for (const nd of nodes) {
     const row = document.createElement("div");
@@ -1353,18 +1385,38 @@ function populateCmpSelectors() {
 }
 
 function switchCmpLayer(layerNum, datatype) {
+  void runBusy("正在计算 CMP", () => analyzeCmpLayer(layerNum, datatype));
+}
+
+function analyzeCmpLayer(layerNum, datatype) {
   if (!state.lib || !state.lib.cells.length) return;
-  const res = state.engine.callJson(11, state.rawGds, state.selectedCellIdx, layerNum, datatype);
+  const res = engineJson(111, NO_INPUT, state.selectedCellIdx, layerNum, datatype);
   if (res.ok && res.density) {
+    showOperationStatus();
+    state.hoveredCmpTile = null;
     state.density = res.density;
     state.cmpLayer = [layerNum, datatype];
     renderStatsAndCmp();
     scheduleRender();
+  } else {
+    populateCmpSelectors();
+    showOperationStatus(`CMP 分析失败 · ${res.error}`);
   }
 }
 
 function renderStatsAndCmp() {
-  if (!state.density || !state.flatData) return;
+  if (!state.density || !state.flatData) {
+    els.chipAreaPill.textContent = "—";
+    els.kpiStrip.replaceChildren();
+    els.densityBars.replaceChildren();
+    els.cmpMinimap.replaceChildren();
+    els.cmpWindowBar.className = "cmp-window-bar mono";
+    els.cmpWindowBar.textContent = "CMP 未分析";
+    els.cmpRange.textContent = "—";
+    els.cmpWindowBadgeFloat.textContent = "CMP 未分析";
+    populateCmpSelectors();
+    return;
+  }
   const d = state.density;
   if (d.cmp_layer) state.cmpLayer = d.cmp_layer;
   const totalPolys = state.flatData.polygons.length;
@@ -1472,20 +1524,21 @@ function renderNetsAndMos() {
     for (const net of nl.nets) {
       const row = document.createElement("div");
       row.className = "net-row" + (state.tracedNetId === net.id ? " active" : "");
-      const dots = net.layers
-        .map(([l, dt]) => `<span class="net-dot" title="L${l}:${dt}" style="background:${getLayerMeta(l, dt).color}"></span>`)
-        .join("");
-      const layerNames = net.layers.map(([l]) => `L${l}`).join("·");
-      row.innerHTML = `
-        <div class="net-head">
-          <span class="net-name mono">${net.name}</span>
-          <span class="net-vias mono">${net.poly_indices.length} 图形 · ${net.via_count} 过孔</span>
-        </div>
-        <div class="net-meta">
-          <span class="net-dots">${dots}</span>
-          <span class="net-layers-txt mono">${layerNames}</span>
-        </div>
-      `;
+      const head = textElement("div", "net-head", "");
+      head.append(
+        textElement("span", "net-name mono", net.name),
+        textElement("span", "net-vias mono", `${net.poly_indices.length} 图形 · ${net.via_count} 过孔`),
+      );
+      const meta = textElement("div", "net-meta", "");
+      const dots = textElement("span", "net-dots", "");
+      for (const [layer, subtype] of net.layers) {
+        const dot = textElement("span", "net-dot", "");
+        dot.title = `L${layer}:${subtype}`;
+        dot.style.background = getLayerMeta(layer, subtype).color;
+        dots.appendChild(dot);
+      }
+      meta.append(dots, textElement("span", "net-layers-txt mono", net.layers.map(([layer]) => `L${layer}`).join("·")));
+      row.append(head, meta);
       row.addEventListener("click", () => {
         setTracedNet(state.tracedNetId === net.id ? -1 : net.id);
       });
@@ -1497,7 +1550,7 @@ function renderNetsAndMos() {
   if (!mos.gates.length) {
     els.mosList.innerHTML = `<div class="muted-val" style="padding:8px">当前单元无 Active ∩ Poly 沟道</div>`;
   } else {
-    const uu = state.lib ? state.lib.user_unit_per_dbu : 0.001;
+    const uu = micronsPerDbu();
     for (const g of mos.gates) {
       const row = document.createElement("div");
       row.className = "mos-row";
@@ -1519,25 +1572,46 @@ function renderNetsAndMos() {
       els.mosList.appendChild(row);
     }
   }
+  if (nl.incomplete_diffusion) {
+    els.netList.prepend(textElement("div", "status-banner warn", "部分扩散区未提取，网络结果不完整。"));
+  }
+  if (mos.rotated_channel_estimates || mos.unchecked_pairs) {
+    const notes = [];
+    if (mos.rotated_channel_estimates) notes.push("旋转矩形沟道为估算");
+    if (mos.unchecked_pairs) notes.push(`${mos.unchecked_pairs} 组候选未检查`);
+    els.mosList.prepend(textElement("div", "status-banner warn", notes.join(" · ")));
+  }
+  if (state.loadError || state.analysisErrors.some((message) => message.startsWith("网络与 MOS"))) {
+    els.netList.textContent = "网络分析未完成";
+    els.mosList.textContent = "MOS 分析未完成";
+  }
+
 }
 
 function renderAuditAndDrc() {
   const aud = state.lib ? state.lib.audit : { error_count: 0, warning_count: 0, issues: [] };
   const drc = state.drc || { rules_checked: 0, violation_count: 0, violations: [] };
   const totalIssues = aud.error_count + aud.warning_count + drc.violation_count;
+  const errors = [state.loadError, ...state.analysisErrors].filter(Boolean);
+  const approximate = drc.approximate_rules ?? [];
+  const empty = state.lib && !state.flatData?.polygons.length && !errors.length;
+  const clean = state.lib && !empty && drc.rules_applied > 0 && !totalIssues && !errors.length && !approximate.length;
 
-  els.tabDrcBadge.textContent = `${totalIssues}`;
-  els.tabDrcBadge.className = "tab-badge mono" + (totalIssues > 0 ? " has-issues" : "");
-
-  if (totalIssues === 0) {
-    els.drcBanner.className = "status-banner pass";
-    els.drcBanner.textContent = `PASS · 流片审计 0 异常 · DRC ${drc.rules_checked} 条规则 0 违规`;
-  } else if (aud.error_count > 0 || drc.violation_count > 0) {
-    els.drcBanner.className = "status-banner fail";
+  els.tabDrcBadge.textContent = `${totalIssues + errors.length + approximate.length}`;
+  els.tabDrcBadge.className = "tab-badge mono" + (totalIssues || errors.length || approximate.length ? " has-issues" : "");
+  els.drcBanner.className = "status-banner " + (clean ? "pass" : errors.length || aud.error_count || drc.violation_count ? "fail" : "warn");
+  if (errors.length) {
+    els.drcBanner.textContent = `分析未完成 · ${errors[0]}`;
+  } else if (empty) {
+    els.drcBanner.textContent = state.lib.cells.length ? "当前单元无可检查图形" : "空库 · 未执行版图分析";
+  } else if (state.drc && drc.rules_applied === 0) {
+    els.drcBanner.textContent = "未应用内置 DRC 规则 · 当前图层无匹配规则";
+  } else if (clean) {
+    els.drcBanner.textContent = `PASS · 审计 0 异常 · DRC ${drc.rules_applied}/${drc.rules_checked} 条规则已应用 · 0 违规`;
+  } else if (state.lib) {
     els.drcBanner.textContent = `DRC ${drc.violation_count} 项违规 · 审计 ${aud.error_count} 错误 / ${aud.warning_count} 警告`;
   } else {
-    els.drcBanner.className = "status-banner warn";
-    els.drcBanner.textContent = `审计 ${aud.warning_count} 警告 · DRC ${drc.rules_checked} 规则通过`;
+    els.drcBanner.textContent = "等待打开版图";
   }
 
   const unified = [];
@@ -1567,36 +1641,39 @@ function renderAuditAndDrc() {
   });
 
   const filtered = unified.filter((u) => state.issueFilter === "all" || u.cat === state.issueFilter);
-  els.issuesList.innerHTML = "";
-  if (totalIssues === 0) {
-    const cleanCard = document.createElement("div");
-    cleanCard.className = "clean-tapeout-card";
-    cleanCard.innerHTML = `
-      <div class="clean-tapeout-title">✓ DRC / 审计全通过（Tapeout Clean）</div>
-      <div class="clean-tapeout-sub mono">0 流片格式错误 · 0 警告 · ${drc.rules_checked}/13 工艺规则 0 违规</div>
-    `;
-    els.issuesList.appendChild(cleanCard);
+  els.issuesList.replaceChildren();
+  for (const message of errors.slice(1)) {
+    els.issuesList.appendChild(textElement("div", "status-banner fail", message));
+  }
+  if (approximate.length) {
+    els.issuesList.appendChild(textElement("div", "status-banner warn", `近似 DRC 规则 · ${approximate.join(", ")}`));
+  }
+  if (clean) {
+    const card = textElement("div", "clean-tapeout-card", "");
+    card.append(
+      textElement("div", "clean-tapeout-title", "✓ 内置 DRC / 审计通过"),
+      textElement("div", "clean-tapeout-sub mono", `${drc.rules_applied}/${drc.rules_checked} 条内置规则已应用 · 0 违规`),
+    );
+    els.issuesList.appendChild(card);
     return;
   }
-  if (!filtered.length) {
-    const empty = document.createElement("div");
-    empty.className = "status-banner pass";
-    empty.textContent = "当前筛选条件下无违规记录";
-    els.issuesList.appendChild(empty);
-    return;
+  if (!filtered.length && totalIssues > 0) {
+    els.issuesList.appendChild(textElement("div", "status-banner", "当前筛选条件下无违规记录"));
   }
 
   for (const item of filtered) {
-    const card = document.createElement("div");
-    card.className = `issue-card kind-${item.cat}` + (item.bbox || item.cellName ? " clickable" : "") + (state.selectedIssueKey === item.key ? " selected" : "");
-    card.innerHTML = `
-      <div class="issue-top">
-        <span class="issue-tag mono">${item.tag}</span>
-        <span class="issue-loc mono">${item.loc}</span>
-      </div>
-      <div class="issue-msg">${item.msg}</div>
-      ${item.bbox ? `<div class="issue-fly mono">点击定位到上下文视野 ↗</div>` : ""}
-    `;
+    const card = textElement("div", `issue-card kind-${item.cat}`, "");
+    card.classList.toggle("clickable", Boolean(item.bbox || item.cellName));
+    card.classList.toggle("selected", state.selectedIssueKey === item.key);
+    const head = textElement("div", "issue-top", "");
+    head.append(
+      textElement("span", "issue-tag mono", item.tag),
+      textElement("span", "issue-loc mono", item.loc),
+    );
+    card.append(head, textElement("div", "issue-msg", item.msg));
+    if (item.bbox) {
+      card.appendChild(textElement("div", "issue-fly mono", "点击定位到上下文视野 ↗"));
+    }
     if (item.bbox || item.cellName) {
       card.addEventListener("click", () => {
         state.selectedIssueKey = item.key;
@@ -1645,65 +1722,80 @@ function renderBinaryInspector() {
   const start = rp.total_records ? rp.offset + 1 : 0;
   const end = rp.offset + recs.length;
   els.recPageLabel.textContent = `${start}–${end} / ${rp.total_records}`;
+  document.getElementById("btn-rec-prev").disabled = rp.offset === 0;
+  document.getElementById("btn-rec-next").disabled = end >= rp.total_records;
   els.recTbody.innerHTML = "";
   for (const r of recs) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td>${r.index}</td>
-      <td>0x${r.byte_offset.toString(16).toUpperCase()}</td>
-      <td>${r.byte_len}B</td>
-      <td class="rec-type">${r.record_type}</td>
-      <td>${r.summary}<span class="rec-hex">${r.raw_hex}</span></td>
-    `;
+    const summary = textElement("td", "", r.summary);
+    summary.appendChild(textElement("span", "rec-hex", r.raw_hex));
+    tr.append(
+      textElement("td", "", r.index),
+      textElement("td", "", `0x${r.byte_offset.toString(16).toUpperCase()}`),
+      textElement("td", "", `${r.byte_len}B`),
+      textElement("td", "rec-type", r.record_type),
+      summary,
+    );
     els.recTbody.appendChild(tr);
   }
 }
 
 // Engine Operations
-function loadRecordsPage(offset) {
-  const safeOff = Math.max(0, offset);
-  const res = state.engine.callJson(9, state.rawGds, safeOff, state.recordsPage.limit, 0);
-  if (res.ok) {
-    state.recordsPage = {
-      offset: safeOff,
-      limit: state.recordsPage.limit,
-      total_records: res.total_records,
-      byte_length: res.byte_length,
-      units_real8: res.units_real8,
-      records: res.records,
-    };
-    renderBinaryInspector();
+function engineJson(cmd, bytes, arg0, arg1, arg2) {
+  try {
+    return state.engine.callJson(cmd, bytes, arg0, arg1, arg2);
+  } catch (error) {
+    return { ok: false, error: error.message || String(error) };
   }
 }
 
-function selectCell(idx) {
-  state.selectedCellIdx = idx;
+function loadRecordsPage(offset) {
+  const safeOff = Math.max(0, offset);
+  const limit = state.recordsPage.limit;
+  const res = engineJson(109, NO_INPUT, safeOff, limit, 0);
+  if (res.ok) {
+    state.recordsPage = {
+      offset: safeOff, limit, total_records: res.total_records,
+      byte_length: res.byte_length, units_real8: res.units_real8, records: res.records,
+    };
+  } else {
+    showOperationStatus(`记录读取失败 · ${res.error}`);
+  }
+  renderBinaryInspector();
+}
+
+function resetViewport() {
   state.selectedPolyIdx = -1;
+  state.selectedIssueKey = null;
   state.highlightBBox = null;
   state.drcFocus = null;
   state.tracedNetId = -1;
-  state.tracedPolySet = new Set();
+  state.tracedPolySet.clear();
+  state.hoveredCmpTile = null;
+  state.rulers = [];
+  state.rulerDraft = null;
+  state.snapPoint = null;
+  state.anim = null;
+  state.dragging = false;
+  state.lastWorld = { x: 0, y: 0 };
+  state.flatData = null;
+  state.density = null;
+  state.cmpLayer = null;
+  state.drc = null;
+  state.netlist = null;
+  state.mos = null;
+  state.analysisErrors = [];
   els.polyCard.classList.add("hidden");
   els.drcFloatBar.classList.add("hidden");
   els.tracePill.classList.add("hidden");
+  els.cursorCoords.textContent = "X: 0.000 µm  Y: 0.000 µm  (0, 0 DBU)";
+  updateRulerPill();
+}
 
-  const t0 = performance.now();
-  state.flatData = state.engine.callJson(2, state.rawGds, idx, -1, 1);
-  state.density = state.engine.callJson(7, state.rawGds, idx, 4, 4).density;
-  state.cmpLayer = state.density && state.density.cmp_layer ? state.density.cmp_layer : null;
-  const drcRes = state.engine.callJson(8, state.rawGds, idx, -1, 0);
-  state.drc = drcRes.ok ? drcRes.drc : { cell_name: "", rules_checked: 0, violation_count: 0, violations: [] };
-  const connRes = state.engine.callJson(12, state.rawGds, idx, -1, 0);
-  state.netlist = connRes.ok ? connRes.netlist : { cell_name: "", net_count: 0, nets: [], poly_to_net: [] };
-  state.mos = connRes.ok ? connRes.mos : { cell_name: "", gate_count: 0, pmos_count: 0, nmos_count: 0, gates: [] };
-  const dt = performance.now() - t0;
-  state.lastTimingMs = dt;
-
-  const cellName = state.lib.cells[idx] ? state.lib.cells[idx].name : "";
-  els.viewportMeta.textContent = `${state.lib.name} · ${cellName} · ${(state.rawGds.length / 1024).toFixed(1)} KB`;
-  els.perfTiming.textContent = `${dt.toFixed(1)} ms`;
-  updateEngineBadge();
-
+function renderCurrentLayout() {
+  const hasSelection = Boolean(state.lib?.cells[state.selectedCellIdx] && state.flatData && state.density);
+  document.getElementById("btn-export-gds").disabled = !hasSelection;
+  document.getElementById("btn-export-svg").disabled = !hasSelection;
   renderLayers();
   renderCells();
   renderStatsAndCmp();
@@ -1712,62 +1804,134 @@ function selectCell(idx) {
   fitToView(false);
 }
 
-function loadGdsBytes(bytes) {
+function selectCell(idx) {
+  void runBusy("正在分析单元", () => analyzeCell(idx));
+}
+
+function analyzeCell(idx) {
+  const cell = state.lib?.cells[idx];
+  if (!cell) return;
+  state.selectedCellIdx = idx;
+  resetViewport();
+  showOperationStatus();
   const t0 = performance.now();
-  state.rawGds = bytes;
+  const get = (label, cmd, args, key) => {
+    const res = engineJson(100 + cmd, NO_INPUT, idx, ...args);
+    if (res.ok) return key ? res[key] : res;
+    state.analysisErrors.push(`${label} · ${res.error || "引擎未返回结果"}`);
+    return null;
+  };
+  state.flatData = get("展平失败", 2, [-1, 1]);
+  if (state.flatData?.polygons.length) {
+    state.density = get("CMP 分析失败", 7, [4, 4], "density");
+    state.cmpLayer = state.density?.cmp_layer ?? null;
+    state.drc = get("DRC 分析失败", 8, [-1, 0], "drc");
+    const conn = get("网络与 MOS 分析失败", 12, [-1, 0]);
+    state.netlist = conn?.netlist ?? null;
+    state.mos = conn?.mos ?? null;
+  }
+  els.viewportMeta.textContent = `${state.lib.name} · ${cell.name} · ${(state.inputSize / 1024).toFixed(1)} KB`;
+  renderCurrentLayout();
+  if (state.analysisErrors.length) setRightTab("drc");
+  updateTiming(t0);
+}
+
+function clearCurrentLibrary(inputSize = 0) {
+  state.inputSize = inputSize;
+  state.lib = null;
+  state.selectedCellIdx = -1;
+  state.loadError = "";
   state.hiddenLayers.clear();
   state.activeLayerKey = null;
-  state.rulers = [];
-  state.rulerDraft = null;
-  state.selectedIssueKey = null;
-  state.drcFocus = null;
-  state.tracedNetId = -1;
-  state.tracedPolySet = new Set();
-  els.drcFloatBar.classList.add("hidden");
-  els.tracePill.classList.add("hidden");
-  updateRulerPill();
+  resetViewport();
+  showOperationStatus();
+  state.recordsPage = { offset: 0, limit: 64, total_records: 0, byte_length: inputSize, units_real8: null, records: [] };
 
-  const decoded = state.engine.callJson(1, bytes, 5, -1, 0);
+}
+
+function loadGdsBytes(bytes, fileName = "") {
+  const t0 = performance.now();
+  clearCurrentLibrary(bytes.length);
+  const decoded = engineJson(14, bytes, 5, -1, 0);
   if (!decoded.ok) {
-    const aud = state.engine.callJson(6, bytes, 5, -1, 0).audit;
-    state.lib = { name: "CORRUPT_STREAM", user_unit_per_dbu: 0.001, meters_per_dbu: 1e-9, top_cells: [], dag: { edges: [], cycles: [], dangling_refs: [] }, cells: [], audit: aud };
-    state.flatData = { bbox: null, polygons: [], texts: [] };
-    state.density = { chip_area_um2: 0, cmp_layer: null, cmp_window_pass: false, max_tile_density: 0, min_tile_density: 0, layers: [], tiles: [] };
-    state.drc = { rules_checked: 0, violation_count: 0, violations: [] };
-    state.netlist = { cell_name: "", net_count: 0, nets: [], poly_to_net: [] };
-    state.mos = { cell_name: "", gate_count: 0, pmos_count: 0, nmos_count: 0, gates: [] };
-    renderLayers();
-    renderCells();
-    renderStatsAndCmp();
-    renderNetsAndMos();
-    renderAuditAndDrc();
-    loadRecordsPage(0);
+    state.loadError = `解码失败 · ${decoded.error}`;
+    const result = engineJson(106, NO_INPUT, 5, -1, 0);
+    state.lib = {
+      name: fileName || "CORRUPT_STREAM", meters_per_dbu: 1e-9,
+      top_cells: [], dag: { cycles: [] }, cells: [],
+      audit: result.audit ?? { error_count: 0, warning_count: 0, issues: [] },
+    };
+    els.viewportMeta.textContent = `${state.lib.name} · 解码失败`;
+    renderCurrentLayout();
     setRightTab("drc");
-    fitToView(false);
-    return;
+  } else {
+    state.lib = decoded;
+    if (decoded.cells.length) {
+      const topIdx = decoded.cells.findIndex((cell) => cell.name === decoded.top_cells[0]);
+      analyzeCell(Math.max(0, topIdx));
+    } else {
+      els.viewportMeta.textContent = `${decoded.name} · 空库`;
+      renderCurrentLayout();
+      setRightTab("drc");
+    }
+    if (decoded.audit.error_count || decoded.audit.warning_count) setRightTab("drc");
   }
-
-  state.lib = decoded;
-  const topName = decoded.top_cells.length ? decoded.top_cells[0] : (decoded.cells[0] ? decoded.cells[0].name : "");
-  const topIdx = Math.max(0, decoded.cells.findIndex((c) => c.name === topName));
   loadRecordsPage(0);
-  selectCell(topIdx);
-  state.lastTimingMs = performance.now() - t0;
+  updateTiming(t0);
+}
+
+function updateTiming(start) {
+  state.lastTimingMs = performance.now() - start;
   els.perfTiming.textContent = `${state.lastTimingMs.toFixed(1)} ms`;
   updateEngineBadge();
-  if (decoded.audit.error_count > 0 || decoded.audit.warning_count > 0) {
-    setRightTab("drc");
-  }
 }
 
 function loadBuiltInSample(sampleIdx) {
-  els.cursorCoords.textContent = "X: 0.000 µm  Y: 0.000 µm  (0, 0 DBU)";
-  document.querySelectorAll("#sample-switch .seg-btn").forEach((b) => {
-    b.classList.toggle("active", Number(b.dataset.sample) === sampleIdx);
-  });
-  const res = state.engine.call(4, new Uint8Array(0), sampleIdx, -1, 0);
-  if (res.status === 0) {
+  void runBusy("正在打开样例", () => openBuiltInSample(sampleIdx));
+}
+
+function openBuiltInSample(sampleIdx) {
+  try {
+    const res = state.engine.call(4, new Uint8Array(0), sampleIdx, -1, 0);
+    if (res.status !== 0) throw new Error(state.engine.decoder.decode(res.out));
+    document.querySelectorAll("#sample-switch .seg-btn").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.sample) === sampleIdx);
+    });
     loadGdsBytes(res.out);
+  } catch (error) {
+    showOperationStatus(`样例打开失败 · ${error.message}`);
+  }
+}
+
+function showFileLoadError(fileName, message) {
+  state.engine.call(15, NO_INPUT);
+  clearCurrentLibrary();
+  state.loadError = message;
+  document.querySelectorAll("#sample-switch .seg-btn.active").forEach((button) => button.classList.remove("active"));
+  els.perfTiming.textContent = "—";
+  els.viewportMeta.textContent = fileName + " · 打开失败";
+  renderCurrentLayout();
+  renderBinaryInspector();
+  setRightTab("drc");
+  showOperationStatus(message);
+}
+
+function loadFile(file) {
+  if (file) void runBusy("正在读取和分析版图", () => openFile(file));
+}
+
+async function openFile(file) {
+  if (!file) return;
+  if (file.size > 32 * 1024 * 1024) {
+    showFileLoadError(file.name, "文件超过浏览器分析上限（32 MiB）");
+    return;
+  }
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    document.querySelectorAll("#sample-switch .seg-btn.active").forEach((button) => button.classList.remove("active"));
+    loadGdsBytes(bytes, file.name);
+  } catch (error) {
+    showFileLoadError(file.name, "打开失败 · " + error.message);
   }
 }
 
@@ -1833,13 +1997,12 @@ function getVisibleLayerPairs() {
 
 function makeFramedPayload(optsObj) {
   const optsBytes = new TextEncoder().encode(JSON.stringify(optsObj));
-  const payload = new Uint8Array(4 + optsBytes.length + state.rawGds.length);
+  const payload = new Uint8Array(4 + optsBytes.length);
   payload[0] = (optsBytes.length >>> 24) & 0xff;
   payload[1] = (optsBytes.length >>> 16) & 0xff;
   payload[2] = (optsBytes.length >>> 8) & 0xff;
   payload[3] = optsBytes.length & 0xff;
   payload.set(optsBytes, 4);
-  payload.set(state.rawGds, 4 + optsBytes.length);
   return payload;
 }
 
@@ -1979,41 +2142,60 @@ function wireEvents() {
   });
 
   // Exports (.gds via cmd=5, .svg via cmd=10, JSON)
-  document.getElementById("btn-export-gds").addEventListener("click", () => {
-    if (!state.lib || !state.lib.cells.length) return;
-    const cellName = state.lib.cells[state.selectedCellIdx].name;
-    const payload = makeFramedPayload({ cell: cellName, flatten: state.flattenOn, layers: getVisibleLayerPairs() });
-    const res = state.engine.call(5, payload);
-    if (res.status === 0) triggerDownload(new Blob([res.out], { type: "application/octet-stream" }), `${cellName}.gds`);
-  });
-  document.getElementById("btn-export-svg").addEventListener("click", () => {
-    if (!state.lib || !state.lib.cells.length) return;
-    const cellName = state.lib.cells[state.selectedCellIdx].name;
-    const payload = makeFramedPayload({ cell: cellName, layers: getVisibleLayerPairs(), theme: state.theme });
-    const res = state.engine.call(10, payload);
-    if (res.status === 0) triggerDownload(new Blob([res.out], { type: "image/svg+xml" }), `${cellName}.svg`);
-  });
-  document.getElementById("btn-export-json").addEventListener("click", () => {
-    const report = { library: state.lib ? state.lib.name : "", audit: state.lib ? state.lib.audit : null, drc: state.drc, density: state.density, netlist: state.netlist, mos: state.mos };
-    triggerDownload(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }), `${state.lib ? state.lib.name : "report"}_audit_drc.json`);
-  });
+  const exports = [
+    ["gds", 5, "application/octet-stream"],
+    ["svg", 10, "image/svg+xml"],
+  ];
+  for (const [ext, cmd, mime] of exports) {
+    document.getElementById(`btn-export-${ext}`).addEventListener("click", () => void runBusy("正在导出 ." + ext, () => {
+      const cell = state.lib?.cells[state.selectedCellIdx];
+      if (!cell) return;
+      try {
+        const payload = makeFramedPayload({
+          cell: cell.name, flatten: state.flattenOn, layers: getVisibleLayerPairs(), theme: state.theme,
+        });
+        const result = state.engine.call(100 + cmd, payload);
+        if (result.status !== 0) {
+          const message = JSON.parse(state.engine.decoder.decode(result.out)).error;
+          throw new Error(message || "引擎拒绝导出");
+        }
+        showOperationStatus();
+        triggerDownload(new Blob([result.out], { type: mime }), `${cell.name}.${ext}`);
+      } catch (error) {
+        showOperationStatus(`导出 .${ext} 失败 · ${error.message}`);
+      }
+    }));
+  }
+  document.getElementById("btn-export-json").addEventListener("click", () => void runBusy("正在导出 JSON", () => {
+    const report = {
+      library: state.lib?.name ?? "", audit: state.lib?.audit ?? null,
+      drc: state.drc, density: state.density, netlist: state.netlist, mos: state.mos,
+      errors: [state.loadError, ...state.analysisErrors].filter(Boolean),
+    };
+    try {
+      const data = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+      triggerDownload(data, `${state.lib?.name || "report"}_audit_drc.json`);
+      showOperationStatus();
+    } catch (error) {
+      showOperationStatus(`导出 JSON 失败 · ${error.message}`);
+    }
+  }));
 
   // File load + Drag-and-drop
-  els.fileInput.addEventListener("change", async (e) => {
-    const f = e.target.files[0];
-    if (f) loadGdsBytes(new Uint8Array(await f.arrayBuffer()));
+  els.fileInput.addEventListener("change", (e) => {
+    const file = e.target.files[0];
     e.target.value = "";
+    void loadFile(file);
   });
   els.dropZone.addEventListener("dragover", (e) => {
     e.preventDefault();
     els.dropOverlay.classList.remove("hidden");
   });
   els.dropZone.addEventListener("dragleave", () => els.dropOverlay.classList.add("hidden"));
-  els.dropZone.addEventListener("drop", async (e) => {
+  els.dropZone.addEventListener("drop", (e) => {
     e.preventDefault();
     els.dropOverlay.classList.add("hidden");
-    const f = e.dataTransfer.files[0];
-    if (f) loadGdsBytes(new Uint8Array(await f.arrayBuffer()));
+    void loadFile(e.dataTransfer.files[0]);
   });
 
   // Canvas interactions
@@ -2049,7 +2231,7 @@ function wireEvents() {
     if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
       const wpt = screenToWorld(sx, sy, rect.width, rect.height);
       state.lastWorld = wpt;
-      const uu = state.lib ? state.lib.user_unit_per_dbu : 0.001;
+      const uu = micronsPerDbu();
       els.cursorCoords.textContent = `X: ${(wpt.x * uu).toFixed(3)} µm  Y: ${(wpt.y * uu).toFixed(3)} µm  (${Math.round(wpt.x)}, ${Math.round(wpt.y)} DBU)`;
       if (state.viewMode === "2d" && state.tool === "ruler") {
         const snap = findSnapVertex(sx, sy, rect.width, rect.height);
@@ -2119,6 +2301,8 @@ function wireEvents() {
     scheduleRender();
   }, { passive: false });
 
+  wireTouchCanvas();
+
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
@@ -2155,10 +2339,105 @@ function wireEvents() {
   window.addEventListener("resize", scheduleRender);
 }
 
+function wireTouchCanvas() {
+  let previous = null;
+  let start = null;
+  let moved = false;
+
+  const center = (touches) => {
+    const first = touches[0];
+    const second = touches[1];
+    if (!second) return { x: first.clientX, y: first.clientY, distance: 0 };
+    return {
+      x: (first.clientX + second.clientX) / 2,
+      y: (first.clientY + second.clientY) / 2,
+      distance: Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY),
+    };
+  };
+
+  els.canvas.addEventListener("touchstart", (event) => {
+    event.preventDefault();
+    previous = center(event.touches);
+    if (event.touches.length === 1) {
+      start = previous;
+      moved = false;
+    } else {
+      moved = true;
+    }
+  }, { passive: false });
+
+  els.canvas.addEventListener("touchmove", (event) => {
+    event.preventDefault();
+    if (!previous || !event.touches.length || state.busy) return;
+    const position = center(event.touches);
+    const dx = position.x - previous.x;
+    const dy = position.y - previous.y;
+    moved ||= Boolean(start && Math.hypot(position.x - start.x, position.y - start.y) > 4);
+    if (!moved) return;
+    const zoom = previous.distance && position.distance ? position.distance / previous.distance : 1;
+    if (state.viewMode === "25d") {
+      state.cam3d.panX += dx;
+      state.cam3d.panY += dy;
+      state.cam3d.scale = Math.max(0.002, Math.min(50, state.cam3d.scale * zoom));
+    } else {
+      const rect = els.canvas.getBoundingClientRect();
+      const before = screenToWorld(previous.x - rect.left, previous.y - rect.top, rect.width, rect.height);
+      state.cam.scale = Math.max(0.002, Math.min(50, state.cam.scale * zoom));
+      const after = screenToWorld(position.x - rect.left, position.y - rect.top, rect.width, rect.height);
+      state.cam.x += before.x - after.x;
+      state.cam.y += before.y - after.y;
+    }
+    previous = position;
+    scheduleRender();
+  }, { passive: false });
+
+  els.canvas.addEventListener("touchend", (event) => {
+    event.preventDefault();
+    if (event.touches.length) {
+      previous = center(event.touches);
+      return;
+    }
+    if (!moved && start && !state.busy && state.viewMode !== "25d") {
+      const rect = els.canvas.getBoundingClientRect();
+      const x = start.x - rect.left;
+      const y = start.y - rect.top;
+      const point = screenToWorld(x, y, rect.width, rect.height);
+      if (state.tool === "ruler" && state.viewMode === "2d") {
+        const p = findSnapVertex(x, y, rect.width, rect.height) || point;
+        if (state.rulerDraft) {
+          state.rulers.push({ ...state.rulerDraft, x2: p.x, y2: p.y });
+          state.rulerDraft = null;
+          updateRulerPill();
+        } else {
+          state.rulerDraft = { x1: p.x, y1: p.y, x2: p.x, y2: p.y };
+        }
+      } else {
+        showPolygonCard(pickPolygonAt(point.x, point.y));
+      }
+      scheduleRender();
+    }
+    previous = null;
+    start = null;
+  }, { passive: false });
+
+  els.canvas.addEventListener("touchcancel", () => {
+    previous = null;
+    start = null;
+  });
+}
+
 // Bootstrap
 async function main() {
+  document.getElementById("btn-export-gds").disabled = true;
+  document.getElementById("btn-export-svg").disabled = true;
+  try {
+    state.engine = await MoonGdsEngine.load();
+  } catch (error) {
+    els.badge.textContent = "引擎加载失败";
+    showOperationStatus(`无法加载 Wasm-GC 或 JS 引擎 · ${error.message}`);
+    return;
+  }
   wireEvents();
-  state.engine = await MoonGdsEngine.load();
   loadBuiltInSample(3); // 5-Stage CMOS Ring Oscillator by default
 }
 

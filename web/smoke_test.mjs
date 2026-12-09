@@ -142,6 +142,33 @@ async function testEngine(label, exp) {
   assert.equal(expLib.cells.length, 1);
   assert.equal(expLib.cells[0].name, "SRAM_4X4_TOP");
 
+  // A retained layout only receives its bytes once. Cached analysis and exports
+  // use empty input (or just export options) and match the original commands.
+  const opened = invoke(exp, 14, s1.out, 5);
+  assert.equal(opened.status, 0);
+  assert.equal(JSON.parse(dec.decode(opened.out)).name, lib1.name);
+  const cachedFlat = invoke(exp, 102, new Uint8Array(0), sramIdx);
+  assert.equal(cachedFlat.status, 0);
+  assert.deepEqual(JSON.parse(dec.decode(cachedFlat.out)), flat1);
+  const otherIdx = lib1.cells.findIndex((_, idx) => idx !== sramIdx);
+  assert.deepEqual(
+    invoke(exp, 102, new Uint8Array(0), otherIdx).out,
+    invoke(exp, 2, s1.out, otherIdx).out,
+  );
+  const options = { cell: "SRAM_4X4_TOP", flatten: true, layers: [[7, 0], [9, 0]], theme: "dark" };
+  for (const command of [5, 10]) {
+    const retained = invoke(exp, 100 + command, framePayload(options, new Uint8Array(0)));
+    const direct = invoke(exp, command, framePayload(options, s1.out));
+    assert.equal(retained.status, 0);
+    assert.deepEqual(retained.out, direct.out);
+  }
+  const invalid = invoke(exp, 14, new Uint8Array([1]));
+  assert.notEqual(invalid.status, 0);
+  assert.notEqual(invoke(exp, 102).status, 0, "failed load clears stale decoded layout");
+  assert.ok(JSON.parse(dec.decode(invoke(exp, 106).out)).audit.error_count > 0);
+  assert.equal(invoke(exp, 15).status, 0);
+  assert.notEqual(invoke(exp, 102).status, 0);
+
   console.log(
     `[smoke_test] ${label}: ALL PASS (RingOsc=0 DRC/7 nets/10 MOS, SRAM=189 polys/0 DRC/68 MOS, NAND2=0 DRC/5 nets/4 MOS, Defects=6 DRC, REAL8=${rec3.units_real8.user_unit.hex}, SVG=${svgRes.out.length}B)`
   );

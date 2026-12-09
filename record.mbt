@@ -397,6 +397,17 @@ pub fn encode_record(
   record_type : RecordType,
   payload : RecordPayload,
 ) -> Unit raise GdsError {
+  if payload is Int2s(values) {
+    for n in values {
+      if n < -32768 || n > 32767 {
+        raise GdsError::InvalidPayloadLength(
+          @debug.to_string(record_type) +
+          " INT2 value outside -32768..32767: " +
+          n.to_string(),
+        )
+      }
+    }
+  }
   let (dt_code, body_len) = match payload {
     Empty => (0, 0)
     BitArray(_) => (1, 2)
@@ -451,9 +462,8 @@ pub fn encode_record(
 
 ///|
 /// Bounded-memory chunked GDSII record scanner.
-/// Buffers at most the currently incomplete single GDSII record (`<= 65535` bytes)
-/// and compacts consumed bytes to keep resident memory bounded across arbitrary
-/// chunk feeds.
+/// Copies fed chunks into a pending buffer and compacts consumed bytes on later
+/// feeds. Drain records between feeds and limit chunk size to bound memory.
 pub struct StreamScanner {
   priv mut pending : Array[Byte]
   priv mut pos : Int32

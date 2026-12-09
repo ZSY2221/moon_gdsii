@@ -695,3 +695,48 @@ test "scan_stream_stats sorts layers by layer then datatype" {
   let stats = @gdsii.scan_stream_stats([raw])
   assert_eq(stats.layers, [(2, 1), (7, 0), (7, 2)])
 }
+
+///|
+test "missing element layer and datatype fail decoding and auditing" {
+  for missing in [@gdsii.RecordType::Layer, @gdsii.RecordType::Datatype] {
+    let b = @buffer.Buffer()
+    let time = [126, 12, 8, 0, 0, 0, 126, 12, 8, 0, 0, 0]
+    @gdsii.encode_record(b, Header, Int2s([600]))
+    @gdsii.encode_record(b, BgnLib, Int2s(time))
+    @gdsii.encode_record(b, LibName, Ascii("L"))
+    @gdsii.encode_record(b, Units, Real8s([0.001, 1.0e-9]))
+    @gdsii.encode_record(b, BgnStr, Int2s(time))
+    @gdsii.encode_record(b, StrName, Ascii("TOP"))
+    @gdsii.encode_record(b, Boundary, Empty)
+    if missing != Layer {
+      @gdsii.encode_record(b, Layer, Int2s([7]))
+    }
+    if missing != Datatype {
+      @gdsii.encode_record(b, Datatype, Int2s([0]))
+    }
+    @gdsii.encode_record(b, Xy, Int4s([0, 0, 10, 0, 10, 10, 0, 10, 0, 0]))
+    @gdsii.encode_record(b, EndEl, Empty)
+    @gdsii.encode_record(b, EndStr, Empty)
+    @gdsii.encode_record(b, EndLib, Empty)
+    let bytes = b.to_bytes()
+    let decode = Ok(@gdsii.decode_bytes(bytes)) catch { e => Err(e) }
+    assert_true(decode is Err(@gdsii.MissingRequiredRecord(_)))
+    let audit = @gdsii.audit_bytes(bytes)
+    assert_eq(audit.error_count, 1)
+    assert_true(audit.issues.any(fn(issue) { issue.code == "GDS-E006" }))
+  }
+}
+
+///|
+test "INT2 rejects overflow before writing to the destination buffer" {
+  let b = @buffer.Buffer()
+  for value in [-32769, 32768, 65543] {
+    let result = Ok(@gdsii.encode_record(b, Layer, Int2s([value]))) catch {
+      e => Err(e)
+    }
+    assert_true(result is Err(@gdsii.InvalidPayloadLength(_)))
+    assert_eq(b.to_bytes().length(), 0)
+  }
+  @gdsii.encode_record(b, Layer, Int2s([-32768, 32767]))
+  assert_eq(b.to_bytes().length(), 8)
+}

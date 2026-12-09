@@ -175,3 +175,25 @@ test "connectivity handles non-conductive cells, floating active, near-boundary 
   let names_many = nl_many.nets.map(fn(n) { n.name })
   assert_true(names_many.contains("NET_100"))
 }
+
+///|
+test "co-oriented rectangles recognize MOS channels after 45 degree rotation" {
+  let leaf = @gdsii.GdsCell::new("UNIT", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::rect(2, 0, 0, 0, 100, 60)),
+    @gdsii.Boundary(@gdsii.Boundary::rect(3, 0, 45, -40, 55, 100)),
+  ])
+  let top = @gdsii.GdsCell::new("TOP", elements=[
+    @gdsii.Sref(
+      @gdsii.Sref::new("UNIT", @gdsii.Point::new(0, 0), angle=Some(45.0)),
+    ),
+  ])
+  let lib = @gdsii.GdsLibrary::new("GATES", cells=[top, leaf])
+  let mos = @gdsii.extract_mos_gates(lib, "TOP")
+  assert_eq(mos.gate_count, 1)
+  assert_true(mos.rotated_channel_estimates)
+  assert_eq(mos.unchecked_pairs, 0)
+  assert_true(conn_approx(mos.gates[0].width_dbu, 60.0))
+  assert_true(conn_approx(mos.gates[0].length_dbu, 10.0))
+  assert_true(conn_approx(mos.gates[0].area_dbu2, 600.0))
+  assert_true(@gdsii.extract_nets(lib, "TOP").incomplete_diffusion)
+}

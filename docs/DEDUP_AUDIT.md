@@ -35,7 +35,7 @@ All queries executed on `2026-12-08`:
 | `zhuguiyuan/eda-router@0.1.3` | Place & Route | Congestion-aware routing | Routing topology before GDSII stream-out |
 | `001-Elsa/gerberguard@0.1.0` | PCB Manufacturing | RS-274X Gerber (board level) | Adjacent board preflight, distinct from IC silicon mask GDSII |
 | `IvanAXu/BioSeqs@0.1.16` | Bioinformatics (`edaseq_demo`) | Sequence analysis | Unrelated |
-| **`ZSY2221/gdsii@0.1.0`** | **IC Physical Layout & Tapeout** | **Calma GDSII v6.0 binary stream** | **Fills the IC silicon mask layout, hierarchy flattening, CMP density & tapeout audit stage** |
+| **`ZSY2221/gdsii@0.1.2`** | **IC Physical Layout & Tapeout** | **Calma GDSII v6.0 binary stream** | **Fills the IC silicon mask layout, hierarchy flattening, CMP density & tapeout audit stage** |
 
 ## 3. Earlier Candidate Note (`moon_comtrade`)
 Initial audit on `2026-12-08` for COMTRADE power fault recording detected `dongxuan2012/oscbridge@0.2.0` (`https://github.com/dongxuan2012/moonbit-oscbridge`, published `2026-09-30`, COMTRADE-1999 ASCII parser + Arrow export). Per zero-collision policy, `moon_comtrade` was aborted cleanly before writing any file and switched to `ZSY2221/gdsii`.

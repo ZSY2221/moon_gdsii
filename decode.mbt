@@ -40,8 +40,8 @@ priv enum PendingElemKind {
 ///|
 priv struct PendingElem {
   kind : PendingElemKind
-  mut layer : Int32
-  mut sub_type : Int32
+  mut layer : Int32?
+  mut sub_type : Int32?
   mut path_type : Int32?
   mut width : Int32?
   mut bgn_extn : Int32?
@@ -65,8 +65,8 @@ priv struct PendingElem {
 fn PendingElem::new(kind : PendingElemKind) -> PendingElem {
   {
     kind,
-    layer: 0,
-    sub_type: 0,
+    layer: None,
+    sub_type: None,
     path_type: None,
     width: None,
     bgn_extn: None,
@@ -182,6 +182,120 @@ fn expect_bitarray(
 }
 
 ///|
+fn read_required_int(
+  existing : Int32?,
+  payload : RecordPayload,
+  name : String,
+) -> Int32 raise GdsError {
+  if existing is Some(_) {
+    raise GdsError::UnexpectedRecord("Duplicate " + name + " in element")
+  }
+  expect_single_int2(payload, name)
+}
+
+///|
+fn read_element_field(
+  elem : PendingElem,
+  record_type : RecordType,
+  payload : RecordPayload,
+) -> Unit raise GdsError {
+  match record_type {
+    ElFlags => elem.elflags = Some(expect_bitarray(payload, "ELFLAGS"))
+    Plex => elem.plex = Some(expect_single_int4(payload, "PLEX"))
+    Layer => elem.layer = Some(read_required_int(elem.layer, payload, "LAYER"))
+    Datatype | TextType | BoxType | NodeType => {
+      let required = match elem.kind {
+        ElemBoundary | ElemPath => Datatype
+        ElemText => TextType
+        ElemBox => BoxType
+        ElemNode => NodeType
+        _ => Unknown(-1)
+      }
+      if record_type != required {
+        raise GdsError::UnexpectedRecord(
+          "Unexpected subtype record: " + @debug.to_string(record_type),
+        )
+      }
+      elem.sub_type = Some(
+        read_required_int(elem.sub_type, payload, @debug.to_string(record_type)),
+      )
+    }
+    PathType => elem.path_type = Some(expect_single_int2(payload, "PATHTYPE"))
+    Width => elem.width = Some(expect_single_int4(payload, "WIDTH"))
+    BgnExtn => elem.bgn_extn = Some(expect_single_int4(payload, "BGNEXTN"))
+    EndExtn => elem.end_extn = Some(expect_single_int4(payload, "ENDEXTN"))
+    Presentation =>
+      elem.presentation = Some(
+        TextPresentation::from_bits(expect_bitarray(payload, "PRESENTATION")),
+      )
+    Sname => elem.sname = Some(expect_ascii(payload, "SNAME"))
+    Strans =>
+      elem.strans = Some(Strans::from_bits(expect_bitarray(payload, "STRANS")))
+    Mag => elem.mag = Some(expect_single_real8(payload, "MAG"))
+    Angle => elem.angle = Some(expect_single_real8(payload, "ANGLE"))
+    ColRow =>
+      match payload {
+        Int2s(xs) => {
+          if xs.length() != 2 {
+            raise GdsError::InvalidPayloadLength(
+              "COLROW requires 2 INT2 values, got " + xs.length().to_string(),
+            )
+          }
+          elem.cols = Some(xs[0])
+          elem.rows = Some(xs[1])
+        }
+        _ => raise GdsError::UnexpectedRecord("COLROW expects INT2 payload")
+      }
+    Xy =>
+      match payload {
+        Int4s(xs) => {
+          if xs.length() % 2 != 0 {
+            raise GdsError::InvalidPayloadLength(
+              "XY coordinate count must be even, got " + xs.length().to_string(),
+            )
+          }
+          for i = 0; i < xs.length(); i = i + 2 {
+            elem.points.push({ x: xs[i], y: xs[i + 1], })
+          }
+        }
+        _ => raise GdsError::UnexpectedRecord("XY expects INT4 payload")
+      }
+    AsciiStringRec => elem.text = Some(expect_ascii(payload, "STRING"))
+    PropAttr =>
+      elem.pending_propattr = Some(expect_single_int2(payload, "PROPATTR"))
+    PropValue => {
+      let val = expect_ascii(payload, "PROPVALUE")
+      match elem.pending_propattr {
+        Some(attr) => {
+          elem.properties.push({ attr, value: val, })
+          elem.pending_propattr = None
+        }
+        None =>
+          raise GdsError::UnexpectedRecord(
+            "PROPVALUE without preceding PROPATTR",
+          )
+      }
+    }
+    _ =>
+      raise GdsError::UnexpectedRecord(
+        "Unexpected record inside element: " + @debug.to_string(record_type),
+      )
+  }
+}
+
+///|
+fn require_element_int(
+  value : Int32?,
+  record_name : String,
+) -> Int32 raise GdsError {
+  match value {
+    Some(n) => n
+    None =>
+      raise GdsError::MissingRequiredRecord("Element missing " + record_name)
+  }
+}
+
+///|
 fn finalize_element(e : PendingElem) -> GdsElement raise GdsError {
   if e.pending_propattr is Some(attr) {
     raise GdsError::MissingRequiredRecord(
@@ -194,8 +308,8 @@ fn finalize_element(e : PendingElem) -> GdsElement raise GdsError {
         raise GdsError::MissingRequiredRecord("BOUNDARY missing XY coordinates")
       }
       Boundary({
-        layer: e.layer,
-        datatype: e.sub_type,
+        layer: require_element_int(e.layer, "LAYER"),
+        datatype: require_element_int(e.sub_type, "DATATYPE"),
         points: e.points,
         elflags: e.elflags,
         plex: e.plex,
@@ -207,8 +321,8 @@ fn finalize_element(e : PendingElem) -> GdsElement raise GdsError {
         raise GdsError::MissingRequiredRecord("PATH missing XY coordinates")
       }
       Path({
-        layer: e.layer,
-        datatype: e.sub_type,
+        layer: require_element_int(e.layer, "LAYER"),
+        datatype: require_element_int(e.sub_type, "DATATYPE"),
         path_type: e.path_type.unwrap_or(0),
         width: e.width.unwrap_or(0),
         bgn_extn: e.bgn_extn,
@@ -280,8 +394,8 @@ fn finalize_element(e : PendingElem) -> GdsElement raise GdsError {
         )
       }
       Text({
-        layer: e.layer,
-        texttype: e.sub_type,
+        layer: require_element_int(e.layer, "LAYER"),
+        texttype: require_element_int(e.sub_type, "TEXTTYPE"),
         presentation: e.presentation,
         path_type: e.path_type,
         width: e.width,
@@ -300,8 +414,8 @@ fn finalize_element(e : PendingElem) -> GdsElement raise GdsError {
         raise GdsError::MissingRequiredRecord("BOX missing XY coordinates")
       }
       Box({
-        layer: e.layer,
-        boxtype: e.sub_type,
+        layer: require_element_int(e.layer, "LAYER"),
+        boxtype: require_element_int(e.sub_type, "BOXTYPE"),
         points: e.points,
         elflags: e.elflags,
         plex: e.plex,
@@ -313,8 +427,8 @@ fn finalize_element(e : PendingElem) -> GdsElement raise GdsError {
         raise GdsError::MissingRequiredRecord("NODE missing XY coordinates")
       }
       Node({
-        layer: e.layer,
-        nodetype: e.sub_type,
+        layer: require_element_int(e.layer, "LAYER"),
+        nodetype: require_element_int(e.sub_type, "NODETYPE"),
         points: e.points,
         elflags: e.elflags,
         plex: e.plex,
@@ -426,6 +540,9 @@ fn DecoderMachine::step(
                   xs.length().to_string(),
                 )
               }
+              if xs[0] <= 0.0 || xs[1] <= 0.0 {
+                raise GdsError::InvalidFloat("UNITS values must be positive")
+              }
               self.user_unit_per_dbu = xs[0]
               self.meters_per_dbu = xs[1]
             }
@@ -523,91 +640,13 @@ fn DecoderMachine::step(
           )
       }
       match rec.record_type {
-        ElFlags => elem.elflags = Some(expect_bitarray(rec.payload, "ELFLAGS"))
-        Plex => elem.plex = Some(expect_single_int4(rec.payload, "PLEX"))
-        Layer => elem.layer = expect_single_int2(rec.payload, "LAYER")
-        Datatype => elem.sub_type = expect_single_int2(rec.payload, "DATATYPE")
-        TextType => elem.sub_type = expect_single_int2(rec.payload, "TEXTTYPE")
-        BoxType => elem.sub_type = expect_single_int2(rec.payload, "BOXTYPE")
-        NodeType => elem.sub_type = expect_single_int2(rec.payload, "NODETYPE")
-        PathType =>
-          elem.path_type = Some(expect_single_int2(rec.payload, "PATHTYPE"))
-        Width => elem.width = Some(expect_single_int4(rec.payload, "WIDTH"))
-        BgnExtn =>
-          elem.bgn_extn = Some(expect_single_int4(rec.payload, "BGNEXTN"))
-        EndExtn =>
-          elem.end_extn = Some(expect_single_int4(rec.payload, "ENDEXTN"))
-        Presentation =>
-          elem.presentation = Some(
-            TextPresentation::from_bits(
-              expect_bitarray(rec.payload, "PRESENTATION"),
-            ),
-          )
-        Sname => elem.sname = Some(expect_ascii(rec.payload, "SNAME"))
-        Strans =>
-          elem.strans = Some(
-            Strans::from_bits(expect_bitarray(rec.payload, "STRANS")),
-          )
-        Mag => elem.mag = Some(expect_single_real8(rec.payload, "MAG"))
-        Angle => elem.angle = Some(expect_single_real8(rec.payload, "ANGLE"))
-        ColRow =>
-          match rec.payload {
-            Int2s(xs) => {
-              if xs.length() != 2 {
-                raise GdsError::InvalidPayloadLength(
-                  "COLROW requires 2 INT2 values, got " +
-                  xs.length().to_string(),
-                )
-              }
-              elem.cols = Some(xs[0])
-              elem.rows = Some(xs[1])
-            }
-            _ => raise GdsError::UnexpectedRecord("COLROW expects INT2 payload")
-          }
-        Xy =>
-          match rec.payload {
-            Int4s(xs) => {
-              if xs.length() % 2 != 0 {
-                raise GdsError::InvalidPayloadLength(
-                  "XY coordinate count must be even, got " +
-                  xs.length().to_string(),
-                )
-              }
-              for i = 0; i < xs.length(); i = i + 2 {
-                elem.points.push({ x: xs[i], y: xs[i + 1], })
-              }
-            }
-            _ => raise GdsError::UnexpectedRecord("XY expects INT4 payload")
-          }
-        AsciiStringRec => elem.text = Some(expect_ascii(rec.payload, "STRING"))
-        PropAttr =>
-          elem.pending_propattr = Some(
-            expect_single_int2(rec.payload, "PROPATTR"),
-          )
-        PropValue => {
-          let val = expect_ascii(rec.payload, "PROPVALUE")
-          match elem.pending_propattr {
-            Some(attr) => {
-              elem.properties.push({ attr, value: val, })
-              elem.pending_propattr = None
-            }
-            None =>
-              raise GdsError::UnexpectedRecord(
-                "PROPVALUE without preceding PROPATTR",
-              )
-          }
-        }
         EndEl => {
           let finalized = finalize_element(elem)
           self.cur_cell_elements.push(finalized)
           self.cur_elem = None
           self.state = InCell
         }
-        _ =>
-          raise GdsError::UnexpectedRecord(
-            "Unexpected record inside element: " +
-            @debug.to_string(rec.record_type),
-          )
+        _ => read_element_field(elem, rec.record_type, rec.payload)
       }
     }
   }
@@ -689,8 +728,8 @@ pub fn decode_bytes(data : Bytes) -> GdsLibrary raise GdsError {
 }
 
 ///|
-/// Scans a chunked GDSII stream in constant bounded memory (never materializing
-/// geometry arrays) and returns element/cell counts and sorted `(layer, datatype)` pairs.
+/// Scans a chunked GDSII stream without retaining an AST. Working memory depends
+/// on the largest supplied chunk and the number of distinct layer keys. Returns `(layer, datatype)` pairs.
 pub fn scan_stream_stats(chunks : Array[Bytes]) -> StreamStats raise GdsError {
   let scanner = StreamScanner::new()
   let mut record_count = 0

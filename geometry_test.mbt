@@ -550,3 +550,142 @@ test "analyze_density fallback layer selection and filter_library_layers on Boun
   )
   assert_eq(re_ce.cells[0].elements.length(), 1)
 }
+
+///|
+test "negative PATH width stays fixed through reference magnification" {
+  let zero = @gdsii.Point::new(0, 0)
+  let line = [zero, @gdsii.Point::new(100, 0)]
+  let leaf = @gdsii.GdsCell::new("LEAF", elements=[
+    @gdsii.Path(@gdsii.Path::new(7, 0, line, width=-20, path_type=2)),
+  ])
+  let root = @gdsii.GdsCell::new("TOP", elements=[
+    @gdsii.Sref(@gdsii.Sref::new("LEAF", zero, mag=Some(2.0))),
+  ])
+  let lib = @gdsii.GdsLibrary::new("L", cells=[root, leaf])
+  let bbox = @gdsii.flatten_cell(lib, "TOP").bbox.unwrap()
+  assert_true(approx(bbox.height(), 20.0))
+  assert_true(approx(bbox.min_x, -10.0))
+  assert_true(approx(bbox.max_x, 210.0))
+  let huge = @gdsii.path_to_polygon(
+    @gdsii.Path::new(7, 0, line, width=-2147483648),
+  )
+  assert_true(approx(@gdsii.polygon_bbox(huge).unwrap().height(), 2147483648.0))
+}
+
+///|
+test "nested SREF and AREF apply absolute STRANS while transforming the origin" {
+  let origin = @gdsii.Point::new(0, 0)
+  let leaf = @gdsii.GdsCell::new("LEAF", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 100, 30)),
+  ])
+  let flags = Some(@gdsii.Strans::new(abs_mag=true, abs_angle=true))
+  let mid = @gdsii.GdsCell::new("MID", elements=[
+    @gdsii.Sref(
+      @gdsii.Sref::new("LEAF", @gdsii.Point::new(10, 0), strans=flags),
+    ),
+    @gdsii.Aref(
+      @gdsii.Aref::new(
+        "LEAF",
+        2,
+        1,
+        @gdsii.Point::new(20, 0),
+        @gdsii.Point::new(60, 0),
+        @gdsii.Point::new(20, 10),
+        strans=flags,
+      ),
+    ),
+  ])
+  let root = @gdsii.GdsCell::new("TOP", elements=[
+    @gdsii.Sref(
+      @gdsii.Sref::new("MID", origin, mag=Some(2.0), angle=Some(90.0)),
+    ),
+  ])
+  let lib = @gdsii.GdsLibrary::new("L", cells=[root, mid, leaf])
+  let flat = @gdsii.flatten_cell(lib, "TOP")
+  assert_eq(flat.polygons.length(), 3)
+  for i, poly in flat.polygons {
+    let bbox = @gdsii.polygon_bbox(poly.points).unwrap()
+    assert_true(approx(bbox.width(), 100.0))
+    assert_true(approx(bbox.height(), 30.0))
+    assert_true(approx(bbox.min_y, [20.0, 40.0, 80.0][i]))
+  }
+}
+
+///|
+test "deep hierarchy traversal stays iterative and rejects oversized arrays" {
+  let count = 4200
+  let origin = @gdsii.Point::new(0, 0)
+  let chain = Array::makei(count, fn(i) {
+    let elements : Array[@gdsii.GdsElement] = if i + 1 < count {
+      [@gdsii.Sref(@gdsii.Sref::new((i + 1).to_string(), origin))]
+    } else {
+      [@gdsii.Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 10, 10))]
+    }
+    @gdsii.GdsCell::new(i.to_string(), elements~)
+  })
+  let root = @gdsii.GdsCell::new("ARRAY", elements=[
+    @gdsii.Aref(@gdsii.Aref::new("0", 32767, 32767, origin, origin, origin)),
+  ])
+  chain.push(root)
+  let lib = @gdsii.GdsLibrary::new("DEEP", cells=chain)
+  assert_true(@gdsii.build_cell_dag(lib).cycles.is_empty())
+  assert_eq(@gdsii.flatten_cell(lib, "0").polygons.length(), 1)
+  let result = Ok(@gdsii.flatten_cell(lib, "ARRAY")) catch { e => Err(e) }
+  assert_true(result is Err(@gdsii.InvalidGeometry(_)))
+}
+
+///|
+test "area near INT4 limits is translation invariant and oversized export is rejected" {
+  let k = 2147483500
+  let cell = @gdsii.GdsCell::new("UNIT", elements=[
+    @gdsii.Boundary(@gdsii.Boundary::rect(7, 0, k, k, k + 5, k + 5)),
+  ])
+  let top = @gdsii.GdsCell::new("TOP", elements=[
+    @gdsii.Sref(@gdsii.Sref::new("UNIT", @gdsii.Point::new(1000, 1000))),
+  ])
+  let lib = @gdsii.GdsLibrary::new("BIG", cells=[top, cell])
+  let flat = @gdsii.flatten_cell(lib, "TOP")
+  assert_eq(@gdsii.polygon_area(flat.polygons[0].points), 25.0)
+  assert_eq(
+    @gdsii.analyze_density(lib, "TOP", tile_cols=1, tile_rows=1).layers[0].area_dbu2,
+    25.0,
+  )
+  let out = Ok(@gdsii.clip_flattened_to_library(flat, 0.001, 1.0e-9)) catch {
+    e => Err(e)
+  }
+  assert_true(out is Err(@gdsii.InvalidGeometry(_)))
+}
+
+///|
+test "CMP unions overlapping diagonal polygons before calculating density" {
+  let tri = [
+    @gdsii.Point::new(0, 0),
+    @gdsii.Point::new(100, 0),
+    @gdsii.Point::new(0, 100),
+    @gdsii.Point::new(0, 0),
+  ]
+  let overlap = [
+    @gdsii.Point::new(100, 100),
+    @gdsii.Point::new(100, 0),
+    @gdsii.Point::new(0, 0),
+    @gdsii.Point::new(100, 100),
+  ]
+  let lib = @gdsii.GdsLibrary::new("L", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[
+      @gdsii.Boundary(@gdsii.Boundary::new(7, 0, tri)),
+      @gdsii.Boundary(@gdsii.Boundary::new(7, 0, tri)),
+      @gdsii.Boundary(@gdsii.Boundary::new(9, 0, tri)),
+      @gdsii.Boundary(@gdsii.Boundary::new(9, 0, overlap)),
+    ]),
+  ])
+  let den = @gdsii.analyze_density(lib, "TOP", tile_cols=1, tile_rows=1)
+  assert_eq(den.layers[0].area_dbu2, 5000.0)
+  assert_eq(den.layers[1].area_dbu2, 7500.0)
+  assert_eq(den.tiles[0].density_ratio, 0.5)
+  let huge_grid = Ok(
+    @gdsii.analyze_density(lib, "TOP", tile_cols=32767, tile_rows=32767),
+  ) catch {
+    e => Err(e)
+  }
+  assert_true(huge_grid is Err(@gdsii.InvalidGeometry(_)))
+}

@@ -355,3 +355,37 @@ test "drc Enclosure catches via sitting in empty notch of L-shaped metal and han
   assert_eq(rep.violations[1].rule_name, "M2.S.SMALL")
   assert_true((rep.violations[1].measured_dbu - 10.0).abs() < 1.0e-6)
 }
+
+///|
+test "non-Manhattan metal notch cuts into contact enclosure between corners" {
+  let metal = [
+    (0, 0),
+    (300, 0),
+    (300, 290),
+    (290, 300),
+    (165, 300),
+    (165, 170),
+    (150, 170),
+    (150, 300),
+    (0, 300),
+    (0, 0),
+  ].map(fn(p) { @gdsii.Point::new(p.0, p.1) })
+  let lib = @gdsii.GdsLibrary::new("L", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[
+      @gdsii.Boundary(@gdsii.Boundary::new(7, 0, metal)),
+      @gdsii.Boundary(@gdsii.Boundary::rect(6, 0, 120, 100, 170, 150)),
+    ]),
+  ])
+  let rep = @gdsii.check_drc(lib, "TOP")
+  assert_true(
+    rep.violations.any(fn(v) {
+      v.rule_name == "CO.E.M1" && v.measured_dbu == 20.0
+    }),
+  )
+  assert_true(rep.approximate_rules.contains("CO.E.M1"))
+  let unmatched = @gdsii.check_drc(lib, "TOP", rules=[
+    @gdsii.DrcRule::new("OUTSIDE", MinWidth, 200, 0, 10),
+  ])
+  assert_eq(unmatched.rules_checked, 1)
+  assert_eq(unmatched.rules_applied, 0)
+}

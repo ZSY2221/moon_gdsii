@@ -5,6 +5,27 @@ let in_bytes : Array[Byte] = []
 let out_bytes : Array[Byte] = []
 
 ///|
+let retained_bytes : Ref[Bytes?] = Ref(None)
+
+///|
+let retained_library : Ref[@gdsii.GdsLibrary?] = Ref(None)
+
+///|
+fn decode_input(
+  raw : Bytes,
+  use_retained : Bool,
+) -> @gdsii.GdsLibrary raise @gdsii.GdsError {
+  if use_retained {
+    guard retained_library.val is Some(lib) else {
+      raise @gdsii.InvalidGeometry("No decoded GDSII session is available")
+    }
+    lib
+  } else {
+    @gdsii.decode_bytes(raw)
+  }
+}
+
+///|
 pub fn reset_in() -> Unit {
   in_bytes.clear()
 }
@@ -801,8 +822,18 @@ fn write_drc_json(sb : StringBuilder, rep : @gdsii.DrcReport) -> Unit {
   write_json_str(sb, rep.cell_name)
   sb.write_string(",\"rules_checked\":")
   sb.write_string(rep.rules_checked.to_string())
+  sb.write_string(",\"rules_applied\":")
+  sb.write_string(rep.rules_applied.to_string())
   sb.write_string(",\"violation_count\":")
   sb.write_string(rep.violation_count.to_string())
+  sb.write_string(",\"approximate_rules\":[")
+  for i, name in rep.approximate_rules {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    write_json_str(sb, name)
+  }
+  sb.write_char(']')
   sb.write_string(",\"violations\":[")
   for i, v in rep.violations {
     if i > 0 {
@@ -942,6 +973,7 @@ fn write_records_json(
 ///|
 fn parse_framed_payload(
   raw : Bytes,
+  use_retained : Bool,
 ) -> Result[(Map[String, Json], @gdsii.GdsLibrary), String] {
   if raw.length() < 4 {
     return Err("Export payload too short")
@@ -950,7 +982,7 @@ fn parse_framed_payload(
     (raw[1].to_int() << 16) |
     (raw[2].to_int() << 8) |
     raw[3].to_int()
-  if jlen < 0 || 4 + jlen > raw.length() {
+  if jlen < 0 || jlen > raw.length() - 4 {
     return Err("Invalid export header length")
   }
   let opt_txt = @utf8.decode_lossy(raw[4:4 + jlen])
@@ -960,7 +992,7 @@ fn parse_framed_payload(
   }
   let gds_raw = Bytes::from_array(gds_arr)
   let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
-    @gdsii.decode_bytes(gds_raw),
+    decode_input(gds_raw, use_retained),
   ) catch {
     e => Err(e)
   }
@@ -1168,6 +1200,8 @@ fn write_netlist_json(sb : StringBuilder, nl : @gdsii.NetlistReport) -> Unit {
   write_json_str(sb, nl.cell_name)
   sb.write_string(",\"net_count\":")
   sb.write_string(nl.net_count.to_string())
+  sb.write_string(",\"incomplete_diffusion\":")
+  sb.write_string(nl.incomplete_diffusion.to_string())
   sb.write_string(",\"poly_to_net\":[")
   for i, nid in nl.poly_to_net {
     if i > 0 {
@@ -1228,6 +1262,10 @@ fn write_mos_json(sb : StringBuilder, mos : @gdsii.MosReport) -> Unit {
   sb.write_string(mos.pmos_count.to_string())
   sb.write_string(",\"nmos_count\":")
   sb.write_string(mos.nmos_count.to_string())
+  sb.write_string(",\"rotated_channel_estimates\":")
+  sb.write_string(mos.rotated_channel_estimates.to_string())
+  sb.write_string(",\"unchecked_pairs\":")
+  sb.write_string(mos.unchecked_pairs.to_string())
   sb.write_string(",\"gates\":[")
   for i, g in mos.gates {
     if i > 0 {
@@ -1299,10 +1337,25 @@ fn err_json(msg : String) -> Int32 {
 /// - `cmd == 11`: single-layer CMP density for cell index `arg0`, layer `arg1`, datatype `arg2` -> JSON
 /// - `cmd == 12`: connectivity `extract_nets` + `extract_mos_gates` for cell index `arg0` -> JSON
 /// - `cmd == 13`: direct orthogonal boolean RPC (`{"op","a","b"}`) -> JSON polygons + area + bbox
+/// - Command 14 opens a retained layout session and returns the library summary.
+/// - Command 15 clears that session. Add 100 to analysis and export command IDs
+///   to reuse it. Existing commands continue to take explicit bytes.
 pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
   let raw = Bytes::from_array(in_bytes)
+  let use_retained = cmd >= 100
+  let cmd = if use_retained { cmd - 100 } else { cmd }
   match cmd {
-    1 => {
+    15 => {
+      retained_bytes.val = None
+      retained_library.val = None
+      set_out_bytes(b"")
+      0
+    }
+    1 | 14 => {
+      if cmd == 14 {
+        retained_bytes.val = Some(raw)
+        retained_library.val = None
+      }
       let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
         @gdsii.decode_bytes(raw),
       ) catch {
@@ -1311,6 +1364,9 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
       match lib_res {
         Err(e) => err_json(e.to_string())
         Ok(lib) => {
+          if cmd == 14 {
+            retained_library.val = Some(lib)
+          }
           let grid = if arg0 > 0 { arg0 } else { 5 }
           let rep = @gdsii.audit_bytes(raw, grid_dbu=grid)
           let sb = StringBuilder::StringBuilder(capacity=4096)
@@ -1322,7 +1378,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
     }
     2 => {
       let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
-        @gdsii.decode_bytes(raw),
+        decode_input(raw, use_retained),
       ) catch {
         e => Err(e)
       }
@@ -1399,7 +1455,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
       }
     }
     5 =>
-      match parse_framed_payload(raw) {
+      match parse_framed_payload(raw, use_retained) {
         Err(msg) => err_json(msg)
         Ok((opts, lib)) => {
           let mut working = lib
@@ -1447,6 +1503,11 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
         }
       }
     6 => {
+      let raw = if use_retained {
+        retained_bytes.val.unwrap_or(b"")
+      } else {
+        raw
+      }
       let grid = if arg0 > 0 { arg0 } else { 5 }
       let rep = @gdsii.audit_bytes(raw, grid_dbu=grid)
       let sb = StringBuilder::StringBuilder(capacity=1024)
@@ -1458,7 +1519,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
     }
     7 => {
       let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
-        @gdsii.decode_bytes(raw),
+        decode_input(raw, use_retained),
       ) catch {
         e => Err(e)
       }
@@ -1499,7 +1560,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
     }
     8 => {
       let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
-        @gdsii.decode_bytes(raw),
+        decode_input(raw, use_retained),
       ) catch {
         e => Err(e)
       }
@@ -1530,6 +1591,11 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
       }
     }
     9 => {
+      let raw = if use_retained {
+        retained_bytes.val.unwrap_or(b"")
+      } else {
+        raw
+      }
       let offset = if arg0 > 0 { arg0 } else { 0 }
       let limit = if arg1 > 0 { arg1 } else { 256 }
       let (total, recs) = @gdsii.inspect_records(raw, offset~, limit~)
@@ -1547,7 +1613,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
       0
     }
     10 =>
-      match parse_framed_payload(raw) {
+      match parse_framed_payload(raw, use_retained) {
         Err(msg) => err_json(msg)
         Ok((opts, lib)) => {
           let target_cell = json_str_or(
@@ -1591,7 +1657,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
       }
     11 => {
       let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
-        @gdsii.decode_bytes(raw),
+        decode_input(raw, use_retained),
       ) catch {
         e => Err(e)
       }
@@ -1602,7 +1668,11 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
             return err_json("Invalid cell index")
           }
           let cname = lib.cells[arg0].name
-          let target = if arg1 >= 0 { Some((arg1, if arg2 >= 0 { arg2 } else { 0 })) } else { None }
+          let target = if arg1 >= 0 {
+            Some((arg1, if arg2 >= 0 { arg2 } else { 0 }))
+          } else {
+            None
+          }
           let den_res : Result[@gdsii.DensityReport, @gdsii.GdsError] = Ok(
             @gdsii.analyze_density(
               lib,
@@ -1632,7 +1702,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
     }
     12 => {
       let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
-        @gdsii.decode_bytes(raw),
+        decode_input(raw, use_retained),
       ) catch {
         e => Err(e)
       }

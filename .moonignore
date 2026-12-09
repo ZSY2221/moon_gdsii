@@ -7,3 +7,10 @@ docs/
 .gitignore
 .moonignore
 AGENTS.md
+*.log
+*.pyc
+.moon_coverage*
+.moonagent/
+__pycache__/
+node_modules/
+_site/

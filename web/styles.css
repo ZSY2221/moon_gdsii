@@ -513,6 +513,21 @@ html, body {
 }
 
 /* Center Canvas Viewport */
+.operation-status {
+  position: absolute;
+  z-index: 7;
+  bottom: 36px;
+  left: 12px;
+  right: 12px;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--err);
+  overflow-wrap: anywhere;
+}
+
 .viewport {
   position: relative;
   background: var(--bg-canvas);
@@ -521,7 +536,13 @@ html, body {
   overflow: hidden;
 }
 
+.operation-status.busy {
+  color: var(--amber);
+  z-index: 8;
+}
+
 #layout-canvas {
+  touch-action: none;
   display: block;
   width: 100%;
   height: calc(100% - 28px);

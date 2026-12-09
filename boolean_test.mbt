@@ -268,3 +268,17 @@ test "PointF wrappers handle orthogonal + non-Manhattan passthrough without pani
   assert_eq(@gdsii.boolean_and_f([tri], [poly_gate]), [])
   assert_eq(@gdsii.boolean_and_f([r1], [tri]), [])
 }
+
+///|
+test "Boolean winding stays exact beyond signed Int64 area" {
+  let edge = 1100000000
+  let ring = [
+    @gdsii.Point::new(-edge, -edge),
+    @gdsii.Point::new(edge, -edge),
+    @gdsii.Point::new(edge, edge),
+    @gdsii.Point::new(-edge, edge),
+    @gdsii.Point::new(-edge, -edge),
+  ]
+  let output = @gdsii.boolean_or([ring], [])
+  assert_eq(output, [ring])
+}

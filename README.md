@@ -26,21 +26,56 @@ While the MoonBit registry (`mooncakes.io`, checked `2026-12-08`) already hosts 
 
 | Module File | Responsibilities |
 | --- | --- |
-| `real8.mbt` | Pure bitwise IBM System/360 64-bit Excess-64 base-16 float (`REAL8`, `REAL4`, and bit-field `Real8Inspect` disassembly) <-> IEEE-754 `Double` codec |
-| `types.mbt` | Complete GDSII v6.0 AST (`GdsLibrary`, `GdsCell`, `Boundary`, `Path`, `Sref`, `Aref`, `Text`, `Box`, `Node`, `Strans`, `TextPresentation`, `Property`, `Timestamp`, `BBox`) |
-| `record.mbt` | Big-endian 4-byte record framing (`encode_record`), bounded-memory chunked `StreamScanner` (`scan_chunks`), and paginated raw hex record inspector (`inspect_records`) |
-| `decode.mbt` | State-machine stream decoder (`decode_bytes`, `decode_chunks`) + constant-memory `scan_stream_stats` |
-| `encode.mbt` | Canonical Calma GDSII v6.0 binary writer (`encode_library`) with >8191 vertex `XY` record splitting & odd-ASCII `\0` padding |
+| `real8.mbt` | IBM `REAL8` and IEEE-754 `Double` conversion, legacy `REAL4` decoding, and `Real8Inspect` bit-field inspection |
+| `types.mbt` | AST for common GDSII v6.0 elements and selected metadata (`GdsLibrary`, `GdsCell`, `Boundary`, `Path`, `Sref`, `Aref`, `Text`, `Box`, `Node`, `Strans`, `TextPresentation`, `Property`, `Timestamp`, `BBox`) |
+| `record.mbt` | Big-endian 4-byte record framing (`encode_record`), chunked `StreamScanner` (`scan_chunks`), and paginated raw hex record inspector (`inspect_records`) |
+| `decode.mbt` | State-machine stream decoder (`decode_bytes`, `decode_chunks`) + AST-free `scan_stream_stats` |
+| `encode.mbt` | Binary writer for common Calma GDSII v6.0 records (`encode_library`) with >8191 vertex `XY` record splitting & odd-ASCII `\0` padding |
 | `geometry.mbt` | `Transform2D`, `CellDag` 3-color cycle DFS (`build_cell_dag`, `top_cells`, `find_cycles`), `path_to_polygon` (`PATHTYPE` 0/1/2/4 + miter/bevel), `flatten_cell`, Shoelace `polygon_area`, deduplicated single-layer union CMP tile density (`analyze_density`, strict `0–100%`), `filter_library_layers`, `clip_flattened_to_library` |
 | `boolean.mbt` | Pure integer-DBU orthogonal polygon Boolean engine (`boolean_op`, `boolean_or`, `boolean_and`, `boolean_sub`, `boolean_xor`, `union_layer`, `union_layer_f`, `boolean_and_f`, `boolean_sub_f`) via vertical slab decomposition, sharpest-left loop tracing, and keyhole hole-bridging |
-| `drc.mbt` | Union-first spatial-grid accelerated Manhattan DRC engine (`check_drc`, `default_cmos_drc_rules`): keyhole-invariant slab-scanline `MinWidth`, disjoint/edge-distance `MinSpacing`, and exact polygon-containment `Enclosure` checks |
+| `drc.mbt` | Union-first spatial-grid accelerated Manhattan DRC engine (`check_drc`, `default_cmos_drc_rules`): keyhole-invariant slab-scanline `MinWidth`, disjoint/edge-distance `MinSpacing`, and `Enclosure` checks |
 | `connectivity.mbt` | Physical electrical net extractor & MOS device channel recognizer (`extract_nets`, `extract_mos_gates`, `default_cmos_connect_rules`) with `Active \ Poly` diffusion splitting, spatial grid + DSU, `TEXT` label binding, and `Active ∩ Poly` W/L extraction |
-| `audit.mbt` | Zero-panic stream + geometry/hierarchy tapeout conformance auditor (`audit_bytes`, `audit_library`, rules `GDS-E001..E006`, `GDS-E101..E107`, `GDS-W001`, `GDS-W101..W106`) |
+| `audit.mbt` | Stream, geometry, and hierarchy checks for common layout defects (`audit_bytes`, `audit_library`, rules `GDS-E001..E006`, `GDS-E101..E107`, `GDS-W001`, `GDS-W101..W106`) |
 | `samples.mbt` | Built-in deterministic IC layouts (`sample_ring_oscillator`, `sample_sram_4x4`, `sample_cmos_nand2` — all 0 audit/0 DRC — plus `sample_audit_defects` combining stream defects and 6 DRC violations) |
 
 ---
 
 ## Quick Start
+
+The checkout is release candidate `0.1.2`. These commands install the version available on Mooncakes into a separate project. The repository CLI and tests use the release candidate source.
+
+```sh
+moon new --user example gds-hello
+cd gds-hello
+moon add ZSY2221/gdsii
+```
+
+Replace `cmd/main/moon.pkg` with the following.
+
+```moonbit
+import {
+  "ZSY2221/gdsii" @gdsii,
+}
+
+pkgtype(kind: "executable")
+```
+
+Replace `cmd/main/main.mbt` with the following.
+
+```moonbit
+fn main {
+  let lib = @gdsii.sample_cmos_nand2()
+  println(lib.name)
+}
+```
+
+```sh
+moon run --target wasm-gc cmd/main
+# CMOS_NAND2_LIB
+```
+
+The API example below encodes and audits a layout and computes its density.
+
 
 ```moonbit
 test "decode, flatten, audit, and analyze CMP density" {
@@ -68,13 +103,27 @@ test "decode, flatten, audit, and analyze CMP density" {
 }
 ```
 
-Run the standalone CLI demo:
+### Analyze a local GDS file
 
-```bash
-moon -C examples/gds_cli run . --target wasm-gc
+Run from the repository root and replace `layout.gds` with an existing file. The quoted `"$PWD/layout.gds"` works in Bash, zsh, and PowerShell. With no arguments the CLI runs the built-in demo.
+
+```sh
+moon -C examples/gds_cli run --target wasm-gc .
+moon -C examples/gds_cli run --target wasm-gc . -- "$PWD/layout.gds"
+moon -C examples/gds_cli run --target wasm-gc . -- --json "$PWD/layout.gds"
 ```
 
+JSON includes layer union areas, bounding boxes, CMP, nets, MOS channels, and DRC for each top cell, plus library hierarchy and audit diagnostics. Read or decode failures exit 1, and argument errors exit 2. Successful decoding exits 0, with violations and individual analysis errors reported in the output.
+
+
 ---
+
+## Supported Geometry and Limits
+
+- The codec handles common GDSII v6.0 elements and selected metadata. Multiple `XY` records for oversized shapes are a compatibility extension. `REAL8` conversion is subject to precision and range limits. `REAL4` is decoded only.
+- Scanner working memory depends on the largest supplied chunk. Statistics also retain distinct layer keys, and full decoding retains the AST.
+- Flattening caps depth at 8,192, expanded instances at 100,000, element visits at 1,000,000, and vertices at 2,000,000. CMP supports up to 4,096 tiles. Analysis work limits return descriptive errors. `clip_flattened_to_library` rejects coordinates outside the GDSII export range.
+- CMP uses integer union for snappable orthogonal geometry and floating-point integration for other simple contours. DRC reports approximate checks against the built-in CMOS example rules. MOS recognizes co-oriented rotated rectangular channels and reports unchecked candidates. Net extraction can be incomplete for non-orthogonal diffusion.
 
 ## Verification & Bidirectional Cross-Validation (`gdstk 1.0.2`)
 
@@ -82,9 +131,11 @@ moon -C examples/gds_cli run . --target wasm-gc
 
 - `moon fmt --check`, `moon info`, `moon doc -q`: **Pass**
 - `moon check --deny-warn`: **Pass** on `--target wasm-gc`, `--target js`, `--target native`
-- `moon test --deny-warn`: **187 / 187** passed on `--target wasm-gc` and `--target js` (`--target native` runtime tests require `gcc`/`clang` on PATH, executed in Linux CI; locally verified `moon check --deny-warn --target native`)
-- Core line coverage (`moon coverage report -f summary`): **98.61% (`3188 / 3233`)** (`geometry.mbt` `454/457`, `connectivity.mbt` `367/371`, `drc.mbt` `425/433`, `boolean.mbt` `443/459`, `decode.mbt` `297/299`, `record.mbt` `402/405`)
+- `moon test --deny-warn`: **197 / 197** on each of Wasm-GC, JS, and Linux Native.
+- Core line coverage (`moon coverage report -f summary`): **97.25% (3354 / 3449)**.
 - Package purity (`moon package --list`): excludes `tools/`, `web/`, `examples/`, `deliverables/`, `docs/`
+
+See `BENCHMARK.md` in the repository docs for the fixed-fixture timings and commands. [Project docs](https://github.com/ZSY2221/moon_gdsii/tree/main/docs)
 
 ### External Oracle: Python `gdstk 1.0.2`
 
@@ -92,17 +143,24 @@ Verified across both compiled targets (`web/engine/gdsii_bridge.wasm` with `WebA
 
 | Verification Suite | Cases | Max `UNITS` Delta | Max Exact BBox Delta (DBU) | Max Area / Tile Delta | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **Suite A**: `gdstk.write_gds` -> MoonBit (`wasm-gc` & `js`) | 13 / 13 | `0.000e+00` | `0.000e+00` *(1.025 DBU on round-cap `PATHTYPE=1`)* | `1.137e-13` `user^2` | **PASS** |
-| **Suite B**: MoonBit Encode -> `gdstk.read_gds` | 5 / 5 | `0.000e+00` | `0.000e+00` | `5.329e-15` `user^2` | **PASS** |
+| **Suite A**: `gdstk.write_gds` -> MoonBit (`wasm-gc` & `js`) | 13 / 13 | `0.000e+00` | `0.000e+00` *(1.025 DBU on round-cap `PATHTYPE=1`)* | `1.821e-11` `user^2` | **PASS** |
+| **Suite B**: MoonBit Encode -> `gdstk.read_gds` | 5 / 5 | `0.000e+00` | `0.000e+00` | `1.243e-14` `user^2` | **PASS** |
 | **Suite C**: Adversarial / Truncated / Defect Streams | 16 / 16 | — | — | — | **PASS (0 panics)** |
 | **Suite D**: Union-First DRC & Binary `REAL8` Inspector | 8 / 8 | — | — | — | **PASS (`wasm-gc == js`)** |
-| **Suite E**: Orthogonal Boolean, Single-Layer CMP, & Netlist | 7 / 7 | — | `0.000e+00` | `5.55e-16` tile / `0.00e+00` bool | **PASS (`wasm-gc == js`)** |
+| **Suite E**: Orthogonal Boolean, Single-Layer CMP, & Netlist | 8 / 8 | — | `0.000e+00` | `5.55e-16` tile / `0.00e+00` bool | **PASS (`wasm-gc == js`)** |
 
-Reproduce locally:
+Reproduce with Python 3.12 and Node.js 24. Add `--write-report` to update the checked-in report.
 
 ```bash
 python -m venv tools/oracle/venv
-tools/oracle/venv/Scripts/pip install gdstk
+# Linux / macOS
+tools/oracle/venv/bin/python -m pip install -r tools/oracle/requirements.txt
+tools/oracle/venv/bin/python tools/oracle/oracle_runner.py
+```
+
+```powershell
+# Windows
+tools/oracle/venv/Scripts/python -m pip install -r tools/oracle/requirements.txt
 tools/oracle/venv/Scripts/python tools/oracle/oracle_runner.py
 ```
 
@@ -112,21 +170,26 @@ tools/oracle/venv/Scripts/python tools/oracle/oracle_runner.py
 
 Live GitHub Pages Demo: [https://zsy2221.github.io/moon_gdsii/](https://zsy2221.github.io/moon_gdsii/)
 
-The repository includes a zero-CDN, 100% offline KLayout-style CAD workbench powered directly by MoonBit Wasm-GC (`332,456` bytes, zero host imports) with automatic JS fallback and two precision themes (**Photomask Obsidian** dark & **Cleanroom Paper** light):
+The viewer runs from local HTTP or GitHub Pages and analyzes local files up to 32 MiB in the browser. The Wasm-GC engine has zero host imports and falls back to JS when it cannot load.
 
 - 4 built-in IC macros (**5-Stage CMOS Ring Oscillator**, **4×4 SRAM Array**, **CMOS NAND2** — all 0 audit / 0 DRC — plus **Tapeout & DRC Defect Sample**) and local `.gds` drag-and-drop
-- **2D Layout / 2.5D Exploded Process Stack / Single-Layer 4×4 CMP Thermal Map** viewport modes (`Si Substrate` isometric grid, `等轴测 / 侧剖面 / 俯视` presets, and target-layer CMP selector strictly in `0%–100%` with `20%–75%` foundry window indicator)
-- **2D & 2.5D Linked Net Trace + Derived MOS Channel Overlay (`Active ∩ Poly`)**: click any net (or press `N` on a selected polygon) to illuminate multi-layer routing and vertical Contact/Via1 pillars in 3D, or toggle `[DERIVED] MOS 沟道` in the LSW
+- **2D Layout / 2.5D Exploded Process Stack / Single-Layer 4×4 CMP Thermal Map** viewport modes (`Si Substrate` isometric grid, `等轴测 / 侧剖面 / 俯视` presets, and target-layer CMP selector strictly in `0%–100%` with `20%–75%` reference window indicator)
+- **2D & 2.5D Linked Net Trace + Derived MOS Channel Overlay (`Active ∩ Poly`)**: click an extracted net or press `N` on a polygon assigned to one to illuminate multi-layer routing and vertical Contact/Via1 pillars in 3D, or toggle `[DERIVED] MOS 沟道` in the LSW
 - Interactive Layer Selection Window, clickable Cell Hierarchy Tree, Micron Ruler (`R` with vertex snapping), click-to-inspect Polygon card, and **contextual DRC Fly-To** (`max(span × 5.5, 1.8 µm)` with crosshair reticle & detail bar)
 - **Binary & IBM `REAL8` Bit Inspector** (`UNITS` sign / Excess-64 exponent / 56-bit mantissa disassembly + paginated raw records) and filtered `.gds` / vector `.svg` mask / `.json` report export
-- Verified via `node web/smoke_test.mjs` and headless Chrome CDP across 9 desktop (`1440×900`) & mobile (`420×844`) views under `/moon_gdsii/` with `0` console errors, `0` network 404s, and `scrollWidth === 420`.
+- `node web/smoke_test.mjs` checks both engines. Chrome also verifies the `/moon_gdsii/` subpath, the desktop Wasm engine, the 420px JS fallback, and empty or corrupt file states.
 
-Preview locally:
+Set **Settings → Pages → Source → GitHub Actions** to enable deployment. The workflow uploads the viewer and both engines and checks their public URLs.
 
-```bash
-python -m http.server 4173 --directory web
-# Open http://127.0.0.1:4173/
+Use Node.js 24 to build a preview for your current host. The preview is written to an ignored directory. Host-specific JavaScript number formatting does not affect preview builds.
+
+```sh
+node tools/build_web.mjs --preview
+python -m http.server 4173 --directory _build/web-preview
 ```
+
+Release engines are built on Linux. Run `node tools/build_web.mjs --refresh` on Linux or WSL with MoonBit and Node.js 24 to update `web/engine/`. CI uses `--check` for byte-for-byte verification. You can also serve `web/` directly to preview the committed engines.
+
 
 ---
 

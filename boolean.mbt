@@ -293,15 +293,15 @@ fn push_edge(
 }
 
 ///|
-fn signed_area_2x(pts : Array[Point]) -> Int64 {
+fn signed_area_2x(pts : Array[Point]) -> @bigint.BigInt {
   let n = pts.length()
-  let mut sum : Int64 = 0L
+  let mut sum = @bigint.BigInt::from_int(0)
   for i = 0; i < n; i = i + 1 {
     let a = pts[i]
     let b = pts[(i + 1) % n]
     sum = sum +
-      a.x.to_int64() * b.y.to_int64() -
-      b.x.to_int64() * a.y.to_int64()
+      @bigint.BigInt::from_int64(a.x.to_int64() * b.y.to_int64()) -
+      @bigint.BigInt::from_int64(b.x.to_int64() * a.y.to_int64())
   }
   sum
 }
@@ -555,7 +555,7 @@ fn boolean_op_normalized(
     return []
   }
   // Trace directed loops preferring sharpest left turn: 90L > Straight > 90R
-  let outers : Array[(Array[Point], Int64)] = []
+  let outers : Array[(Array[Point], @bigint.BigInt)] = []
   let holes : Array[(Array[Point], Int32, Point)] = []
   for start_i = 0; start_i < edges.length(); start_i = start_i + 1 {
     if edges[start_i].used {
@@ -600,9 +600,9 @@ fn boolean_op_normalized(
     let simp = simplify_open_loop(loop_pts)
     if simp.length() >= 4 {
       let a2 = signed_area_2x(simp)
-      if a2 > 0L {
+      if a2.compare_int(0) > 0 {
         outers.push((simp, a2))
-      } else if a2 < 0L {
+      } else if a2.compare_int(0) < 0 {
         let hi = find_min_xy_idx(simp)
         holes.push((simp, hi, simp[hi]))
       }
@@ -613,7 +613,7 @@ fn boolean_op_normalized(
   }
   if !holes.is_empty() {
     // Snapshot original outers for containment checks so spliced bridges never interfere
-    let orig_outers : Array[(Array[Point], Int64)] = Array(
+    let orig_outers : Array[(Array[Point], @bigint.BigInt)] = Array(
       capacity=outers.length(),
     )
     for o in outers {
@@ -633,7 +633,7 @@ fn boolean_op_normalized(
       let qx2 = anchor.x.to_int64() * 2L + 1L
       let qy2 = anchor.y.to_int64() * 2L + 1L
       let mut parent_idx = -1
-      let mut parent_area : Int64 = 0L
+      let mut parent_area = @bigint.BigInt::from_int(0)
       for oi, o in orig_outers {
         if point2x_in_poly(qx2, qy2, o.0) {
           if parent_idx < 0 || o.1 < parent_area {
@@ -729,7 +729,10 @@ fn try_snap_orth_points(pts : Array[PointF]) -> Array[Point]? {
   for p in pts {
     let rx = p.x.round()
     let ry = p.y.round()
-    if (p.x - rx).abs() > 1.0e-4 || (p.y - ry).abs() > 1.0e-4 {
+    if !fits_int32(rx) ||
+      !fits_int32(ry) ||
+      (p.x - rx).abs() > 1.0e-4 ||
+      (p.y - ry).abs() > 1.0e-4 {
       return None
     }
     out.push(Point::new(rx.to_int(), ry.to_int()))

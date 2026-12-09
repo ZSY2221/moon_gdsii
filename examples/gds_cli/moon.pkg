@@ -1,5 +1,8 @@
 import {
   "ZSY2221/gdsii",
+  "moonbitlang/core/debug",
+  "moonbitlang/core/env",
+  "moonbitlang/x/fs",
 }
 
 pkgtype(kind: "executable")

@@ -67,8 +67,10 @@ pub struct DrcViolation {
 pub struct DrcReport {
   cell_name : String
   rules_checked : Int32
+  rules_applied : Int32
   violation_count : Int32
   violations : Array[DrcViolation]
+  approximate_rules : Array[String]
 }
 
 ///|
@@ -411,23 +413,51 @@ fn bbox_gap(a : BBox, b : BBox) -> (Double, BBox) {
 }
 
 ///|
+fn grid_bounds(
+  bb : BBox,
+  pad : Double,
+  cell_sz : Double,
+) -> (Int32, Int32, Int32, Int32) raise GdsError {
+  let x0 = ((bb.min_x - pad) / cell_sz).floor()
+  let x1 = ((bb.max_x + pad) / cell_sz).floor()
+  let y0 = ((bb.min_y - pad) / cell_sz).floor()
+  let y1 = ((bb.max_y + pad) / cell_sz).floor()
+  if !fits_int32(x0) ||
+    !fits_int32(x1) ||
+    !fits_int32(y0) ||
+    !fits_int32(y1) ||
+    x1 >= 2147483647.0 ||
+    y1 >= 2147483647.0 ||
+    (x1 - x0 + 1.0) * (y1 - y0 + 1.0) > 4096.0 {
+    raise GdsError::InvalidGeometry(
+      "Spatial grid bounds exceed the analysis limit",
+    )
+  }
+  (x0.to_int(), x1.to_int(), y0.to_int(), y1.to_int())
+}
+
+///|
 fn insert_grid(
   grid : Map[(Int32, Int32), Array[Int32]],
   idx : Int32,
   bb : BBox,
   pad : Double,
   cell_sz : Double,
-) -> Unit {
-  let ix0 = ((bb.min_x - pad) / cell_sz).floor().to_int()
-  let ix1 = ((bb.max_x + pad) / cell_sz).floor().to_int()
-  let iy0 = ((bb.min_y - pad) / cell_sz).floor().to_int()
-  let iy1 = ((bb.max_y + pad) / cell_sz).floor().to_int()
+) -> Unit raise GdsError {
+  let (ix0, ix1, iy0, iy1) = grid_bounds(bb, pad, cell_sz)
   for ix = ix0; ix <= ix1; ix = ix + 1 {
     for iy = iy0; iy <= iy1; iy = iy + 1 {
       let key = (ix, iy)
       match grid.get(key) {
         Some(arr) => arr.push(idx)
-        None => grid[key] = [idx]
+        None => {
+          if grid.length() >= 250_000 {
+            raise GdsError::InvalidGeometry(
+              "Spatial grid exceeds 250000 occupied buckets",
+            )
+          }
+          grid[key] = [idx]
+        }
       }
     }
   }
@@ -439,13 +469,10 @@ fn query_grid(
   bb : BBox,
   pad : Double,
   cell_sz : Double,
-) -> Array[Int32] {
+) -> Array[Int32] raise GdsError {
   let out : Array[Int32] = []
   let seen : Map[Int32, Bool] = Map([])
-  let ix0 = ((bb.min_x - pad) / cell_sz).floor().to_int()
-  let ix1 = ((bb.max_x + pad) / cell_sz).floor().to_int()
-  let iy0 = ((bb.min_y - pad) / cell_sz).floor().to_int()
-  let iy1 = ((bb.max_y + pad) / cell_sz).floor().to_int()
+  let (ix0, ix1, iy0, iy1) = grid_bounds(bb, pad, cell_sz)
   for ix = ix0; ix <= ix1; ix = ix + 1 {
     for iy = iy0; iy <= iy1; iy = iy + 1 {
       if grid.get((ix, iy)) is Some(arr) {
@@ -587,67 +614,39 @@ fn poly_edge_distance(
 }
 
 ///|
-fn try_pts_to_int(pts : Array[PointF]) -> Array[Point]? {
-  if !is_manhattan_polygon(pts) {
-    return None
-  }
-  let out : Array[Point] = Array(capacity=pts.length())
-  for p in pts {
-    let rx = p.x.round()
-    let ry = p.y.round()
-    if (p.x - rx).abs() > 1.0e-4 || (p.y - ry).abs() > 1.0e-4 {
-      return None
-    }
-    out.push(Point::new(rx.to_int(), ry.to_int()))
-  }
-  Some(out)
-}
-
-///|
-fn try_bbox_to_int(bb : BBox) -> (Int32, Int32, Int32, Int32)? {
-  let rx0 = bb.min_x.round()
-  let ry0 = bb.min_y.round()
-  let rx1 = bb.max_x.round()
-  let ry1 = bb.max_y.round()
-  if (bb.min_x - rx0).abs() > 1.0e-4 ||
-    (bb.min_y - ry0).abs() > 1.0e-4 ||
-    (bb.max_x - rx1).abs() > 1.0e-4 ||
-    (bb.max_y - ry1).abs() > 1.0e-4 {
-    return None
-  }
-  Some((rx0.to_int(), ry0.to_int(), rx1.to_int(), ry1.to_int()))
-}
-
-///|
-fn expanded_rect_poly(
-  rect : (Int32, Int32, Int32, Int32),
-  margin : Int32,
-) -> Array[Point] {
-  let x0 = rect.0 - margin
-  let y0 = rect.1 - margin
-  let x1 = rect.2 + margin
-  let y1 = rect.3 + margin
-  [
-    Point::new(x0, y0),
-    Point::new(x1, y0),
-    Point::new(x1, y1),
-    Point::new(x0, y1),
-    Point::new(x0, y0),
-  ]
-}
-
-///|
-fn rect_enclosed_by_int_poly(
-  rect : (Int32, Int32, Int32, Int32),
-  margin : Int32,
-  outer : Array[Point],
+fn rect_enclosed_by_polygon(
+  via : BBox,
+  outer : Array[PointF],
+  margin : Double,
 ) -> Bool {
-  let box_arr = [expanded_rect_poly(rect, margin)]
-  let no = simplify_orth_ring(outer)
-  if no.is_empty() {
-    return false
+  let window = BBox::new(
+    via.min_x - margin,
+    via.min_y - margin,
+    via.max_x + margin,
+    via.max_y + margin,
+  )
+  let expected = window.area()
+  let covered = polygon_area(clip_polygon_to_bbox(outer, window))
+  expected > 0.0 && expected - covered <= 1.0e-7 + expected * 1.0e-12
+}
+
+///|
+fn drc_grid_size(
+  items : Array[MergedDrcItem],
+  minimum : Double,
+  pad : Double,
+) -> Double {
+  let mut size = minimum
+  for item in items {
+    let b = item.bbox
+    for span in [b.width(), b.height()] {
+      let candidate = (span + pad * 2.0) / 32.0
+      if candidate > size {
+        size = candidate
+      }
+    }
   }
-  boolean_op_normalized(box_arr, [no], Difference).is_empty()
+  size
 }
 
 ///|
@@ -671,11 +670,23 @@ pub fn check_drc(
     cell_name,
     options=FlattenOptions::new(allow_dangling=true, break_cycles=true),
   )
+  let rule_layers : Map[(Int32, Int32), Bool] = Map([])
+  for rule in rules {
+    if rule.threshold_dbu < 0 {
+      raise GdsError::InvalidGeometry(
+        "DRC threshold must be non-negative: " + rule.rule_name,
+      )
+    }
+    rule_layers[(rule.layer, rule.datatype)] = true
+    if rule.kind is Enclosure {
+      rule_layers[(rule.enclosing_layer, rule.enclosing_datatype)] = true
+    }
+  }
   let raw_by_layer : Map[(Int32, Int32), Array[(Int32, Array[PointF], BBox)]] = Map([],
   )
   for idx, poly in flat.polygons {
-    if BBox::from_points(poly.points) is Some(bb) {
-      let key = (poly.layer, poly.datatype)
+    let key = (poly.layer, poly.datatype)
+    if rule_layers.contains(key) && BBox::from_points(poly.points) is Some(bb) {
       match raw_by_layer.get(key) {
         Some(arr) => arr.push((idx, poly.points, bb))
         None => raw_by_layer[key] = [(idx, poly.points, bb)]
@@ -685,7 +696,13 @@ pub fn check_drc(
   let merged_by_layer : Map[(Int32, Int32), Array[MergedDrcItem]] = Map([])
   for key, raws in raw_by_layer {
     let raw_pts : Array[Array[PointF]] = raws.map(fn(r) { r.1 })
+    check_polygon_work(raw_pts)
     let merged_pts = union_layer_f(raw_pts)
+    if merged_pts.length().to_int64() * raws.length().to_int64() > 20_000_000L {
+      raise GdsError::InvalidGeometry(
+        "DRC source attribution exceeds the polygon pair limit",
+      )
+    }
     let items : Array[MergedDrcItem] = Array(capacity=merged_pts.length())
     for mp in merged_pts {
       if BBox::from_points(mp) is Some(mbb) {
@@ -701,13 +718,19 @@ pub fn check_drc(
     merged_by_layer[key] = items
   }
   let violations : Array[DrcViolation] = []
+  let approximate_rules : Array[String] = []
+  let mut rules_applied = 0
   for rule in rules {
     let key = (rule.layer, rule.datatype)
     let items = merged_by_layer.get(key).unwrap_or([])
     if items.is_empty() {
       continue
     }
+    rules_applied = rules_applied + 1
     let thresh = rule.threshold_dbu.to_double()
+    let mut approximate = items.any(fn(item) {
+      try_snap_orth_points(item.points) is None
+    })
     match rule.kind {
       MinWidth =>
         for item in items {
@@ -732,7 +755,8 @@ pub fn check_drc(
           }
         }
       MinSpacing => {
-        let cell_sz = if thresh > 50.0 { thresh * 2.0 } else { 100.0 }
+        let minimum = if thresh > 50.0 { thresh * 2.0 } else { 100.0 }
+        let cell_sz = drc_grid_size(items, minimum, thresh)
         let grid : Map[(Int32, Int32), Array[Int32]] = Map([])
         for local_i, item in items {
           insert_grid(grid, local_i, item.bbox, thresh, cell_sz)
@@ -785,7 +809,15 @@ pub fn check_drc(
       Enclosure => {
         let enc_key = (rule.enclosing_layer, rule.enclosing_datatype)
         let outers = merged_by_layer.get(enc_key).unwrap_or([])
-        let cell_sz = if thresh > 50.0 { thresh * 4.0 } else { 200.0 }
+        let minimum = if thresh > 50.0 { thresh * 4.0 } else { 200.0 }
+        let cell_sz = drc_grid_size(
+          outers,
+          drc_grid_size(items, minimum, thresh),
+          thresh,
+        )
+        approximate = approximate ||
+          items.any(fn(item) { !is_axis_rect_pts(item.points, item.bbox) }) ||
+          outers.any(fn(item) { try_snap_orth_points(item.points) is None })
         let grid : Map[(Int32, Int32), Array[Int32]] = Map([])
         for oi, o_item in outers {
           insert_grid(grid, oi, o_item.bbox, thresh, cell_sz)
@@ -793,11 +825,6 @@ pub fn check_drc(
         for item in items {
           let vb = item.bbox
           let cands = query_grid(grid, vb, 1.0, cell_sz)
-          let via_center = PointF::new(
-            0.5 * (vb.min_x + vb.max_x),
-            0.5 * (vb.min_y + vb.max_y),
-          )
-          let vb_int_opt = try_bbox_to_int(vb)
           let mut best_margin = 0.0
           let mut passed = false
           for oi in cands {
@@ -829,81 +856,24 @@ pub fn check_drc(
               } else if m > best_margin {
                 best_margin = m
               }
-            } else if vb_int_opt is Some(vb_rect) &&
-              try_pts_to_int(opts) is Some(outer_int) {
-              if !rect_enclosed_by_int_poly(vb_rect, 0, outer_int) {
-                continue
-              }
-              if rect_enclosed_by_int_poly(
-                  vb_rect,
-                  rule.threshold_dbu,
-                  outer_int,
-                ) {
+            } else if rect_enclosed_by_polygon(vb, opts, 0.0) {
+              if rect_enclosed_by_polygon(vb, opts, thresh) {
                 best_margin = thresh
                 passed = true
                 break
               }
               let mut lo = 0
-              let mut hi = rule.threshold_dbu - 1
-              let mut best_i = 0
-              while lo <= hi {
-                let mid = (lo + hi) / 2
-                if rect_enclosed_by_int_poly(vb_rect, mid, outer_int) {
-                  best_i = mid
-                  lo = mid + 1
+              let mut hi = rule.threshold_dbu
+              while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2
+                if rect_enclosed_by_polygon(vb, opts, mid.to_double()) {
+                  lo = mid
                 } else {
-                  hi = mid - 1
+                  hi = mid
                 }
               }
-              let m_f = best_i.to_double()
-              if m_f > best_margin {
-                best_margin = m_f
-              }
-            } else {
-              if !point_in_or_on_polygon(via_center, opts) {
-                continue
-              }
-              let m_l = vb.min_x - ob.min_x
-              let m_r = ob.max_x - vb.max_x
-              let m_b = vb.min_y - ob.min_y
-              let m_t = ob.max_y - vb.max_y
-              let mut m = m_l
-              if m_r < m {
-                m = m_r
-              }
-              if m_b < m {
-                m = m_b
-              }
-              if m_t < m {
-                m = m_t
-              }
-              if m >= thresh - 1.0e-6 {
-                let c0 = PointF::new(
-                  vb.min_x - thresh + 1.0e-4,
-                  vb.min_y - thresh + 1.0e-4,
-                )
-                let c1 = PointF::new(
-                  vb.max_x + thresh - 1.0e-4,
-                  vb.min_y - thresh + 1.0e-4,
-                )
-                let c2 = PointF::new(
-                  vb.max_x + thresh - 1.0e-4,
-                  vb.max_y + thresh - 1.0e-4,
-                )
-                let c3 = PointF::new(
-                  vb.min_x - thresh + 1.0e-4,
-                  vb.max_y + thresh - 1.0e-4,
-                )
-                if point_in_or_on_polygon(c0, opts) &&
-                  point_in_or_on_polygon(c1, opts) &&
-                  point_in_or_on_polygon(c2, opts) &&
-                  point_in_or_on_polygon(c3, opts) {
-                  best_margin = m
-                  passed = true
-                  break
-                }
-              } else if m > best_margin {
-                best_margin = m
+              if lo.to_double() > best_margin {
+                best_margin = lo.to_double()
               }
             }
           }
@@ -933,11 +903,16 @@ pub fn check_drc(
         }
       }
     }
+    if approximate {
+      approximate_rules.push(rule.rule_name)
+    }
   }
   {
     cell_name,
     rules_checked: rules.length(),
+    rules_applied,
     violation_count: violations.length(),
     violations,
+    approximate_rules,
   }
 }

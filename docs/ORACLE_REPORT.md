@@ -1,45 +1,46 @@
 # Bidirectional Cross-Validation Report (`ZSY2221/gdsii` vs Python `gdstk`)
 
-- **Date**: `2026-12-08 20:40:28`
+- **Date**: `2026-12-09 02:37:06 UTC`
+- **Module version**: `0.1.2`
 - **External Oracle**: `gdstk 1.0.2` (Python 3.12.10)
 - **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)
-- **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 5/5, Suite C: 16/16, Suite D: 8/8, Suite E: 7/7, 0 errors, 0 panics)
+- **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 5/5, Suite C: 16/16, Suite D: 8/8, Suite E: 8/8, 0 errors, 0 panics)
 
 ## Summary Accuracy Metrics
 
 - Max `UNITS` (`REAL8`) delta: `0.000e+00` (threshold `< 1e-12`)
 - Max flattened bounding-box delta (exact geometry cases, DBU): `0.000e+00` (threshold `< 1e-6`)
 - Max flattened bounding-box delta (`PATHTYPE=1` round-cap chordal vs `gdstk` 0.01 um tolerance, DBU): `1.025e+00`
-- Max deduplicated per-layer area delta (Suite A, non-round-cap `user_unit^2`): `1.137e-13` (threshold `< 1e-9`)
-- Max deduplicated per-layer area delta (Suite B readback): `5.329e-15` (threshold `< 1e-9`)
+- Max deduplicated per-layer area delta (Suite A, non-round-cap `user_unit^2`): `1.821e-11` (threshold `< 1e-9`)
+- Max deduplicated per-layer area delta (Suite B readback): `1.243e-14` (threshold `< 1e-9`)
 
 ## Suite A: `gdstk.write_gds` -> MoonBit (`wasm-gc` & `js`) Decode / Flatten / Density
 
 | Case | Cells | Max `UNITS` Err | Max BBox Err (DBU) | Max Area Err (`user^2`) | Status |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `A01_polygons_neg_multilayer` | 1 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
-| `A02_paths_pathtype_0_2_4` | 1 | `0.00e+00` | `0.00e+00` | `8.88e-15` | PASS (wasm-gc & js) |
+| `A02_paths_pathtype_0_2_4` | 1 | `0.00e+00` | `0.00e+00` | `1.78e-15` | PASS (wasm-gc & js) |
 | `A02b_paths_round_caps` | 1 | `0.00e+00` | `1.02e+00` | `0.00e+00` | PASS (wasm-gc & js) |
 | `A03_text_labels_transforms` | 1 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
 | `A04_properties_fidelity` | 2 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
-| `A05_sref_reflect_rotate_mag` | 2 | `0.00e+00` | `0.00e+00` | `3.55e-15` | PASS (wasm-gc & js) |
-| `A06_aref_rot_reflect_scale` | 2 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
-| `A07_3level_hierarchy` | 3 | `0.00e+00` | `0.00e+00` | `7.11e-15` | PASS (wasm-gc & js) |
+| `A05_sref_reflect_rotate_mag` | 2 | `0.00e+00` | `0.00e+00` | `6.48e-12` | PASS (wasm-gc & js) |
+| `A06_aref_rot_reflect_scale` | 2 | `0.00e+00` | `0.00e+00` | `7.44e-12` | PASS (wasm-gc & js) |
+| `A07_3level_hierarchy` | 3 | `0.00e+00` | `0.00e+00` | `1.82e-11` | PASS (wasm-gc & js) |
 | `A08_nonstandard_units` | 1 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
 | `A09_stress_250_polys` | 1 | `0.00e+00` | `0.00e+00` | `1.14e-13` | PASS (wasm-gc & js) |
 | `A10_nonmanhattan_octagons` | 1 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
 | `A11_multiple_top_cells` | 3 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
-| `A12_empty_and_label_only` | 2 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
+| `A12_empty_and_label_only` | 2 | `0.00e+00` | `N/A` | `0.00e+00` | PASS (wasm-gc & js) |
 
 ## Suite B: MoonBit Encode -> `gdstk.read_gds` Readback Verification
 
 | Case | Cells Loaded by `gdstk` | Max Layer Area Delta | Status |
 | --- | ---: | ---: | --- |
-| `B01_mbt_cmos_nand2` | 1 | `1.78e-15` | PASS (`gdstk.read_gds` + roundtrip) |
+| `B01_mbt_cmos_nand2` | 1 | `3.55e-15` | PASS (`gdstk.read_gds` + roundtrip) |
 | `B02_mbt_sram_4x4` | 4 | `1.78e-15` | PASS (`gdstk.read_gds` + roundtrip) |
-| `B05_mbt_ring_oscillator` | 2 | `5.33e-15` | PASS (`gdstk.read_gds` + roundtrip) |
-| `B03_custom_json_to_gds` | 2 | `4.44e-16` | PASS (`gdstk.read_gds` + roundtrip) |
-| `B04_flat_filtered_export` | 1 | `8.88e-16` | PASS (`gdstk.read_gds` + roundtrip) |
+| `B05_mbt_ring_oscillator` | 2 | `1.24e-14` | PASS (`gdstk.read_gds` + roundtrip) |
+| `B03_custom_json_to_gds` | 2 | `8.88e-16` | PASS (`gdstk.read_gds` + roundtrip) |
+| `B04_flat_filtered_export` | 1 | `1.33e-15` | PASS (`gdstk.read_gds` + roundtrip) |
 
 ## Suite C: Adversarial & Malformed Binary Inputs (`audit_bytes` Zero-Panic Check)
 
@@ -86,9 +87,11 @@
 | `E05_ring_osc_mos_gates` | `9.31e-10` | `0.00e+00` | `10 gates (2200000 DBU^2)` | PASS (wasm-gc == js) |
 | `E06_single_layer_cmp_union` | `5.55e-16` | `0.00e+00` | `32 tiles in 0..100%` | PASS (wasm-gc == js) |
 | `E07_net_extraction_parity` | `0.00e+00` | `0.00e+00` | `RingOsc+NAND2+SRAM` | PASS (wasm-gc == js) |
+| `E08_split_active_no_short` | `—` | `—` | `LEFT, RIGHT, GATE remain separate` | PASS (wasm-gc == js) |
 
 ## Reproduction Command
 
 ```powershell
-tools/oracle/venv/Scripts/python tools/oracle/oracle_runner.py
+python -m pip install -r tools/oracle/requirements.txt
+python tools/oracle/oracle_runner.py --write-report
 ```

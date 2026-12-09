@@ -31,7 +31,7 @@ pub fn build_cell_dag(GdsLibrary) -> CellDag
 
 pub fn check_drc(GdsLibrary, String, rules? : Array[DrcRule]) -> DrcReport raise GdsError
 
-pub fn clip_flattened_to_library(FlattenedCell, Double, Double, lib_name? : String, clip_bbox? : BBox?) -> GdsLibrary
+pub fn clip_flattened_to_library(FlattenedCell, Double, Double, lib_name? : String, clip_bbox? : BBox?) -> GdsLibrary raise GdsError
 
 pub fn decode_bytes(Bytes) -> GdsLibrary raise GdsError
 
@@ -242,8 +242,10 @@ pub struct DensityReport {
 pub struct DrcReport {
   cell_name : String
   rules_checked : Int32
+  rules_applied : Int32
   violation_count : Int32
   violations : Array[DrcViolation]
+  approximate_rules : Array[String]
 }
 
 #derive(Eq, @debug.Debug)
@@ -394,6 +396,8 @@ pub struct MosReport {
   pmos_count : Int32
   nmos_count : Int32
   gates : Array[MosGate]
+  rotated_channel_estimates : Bool
+  unchecked_pairs : Int32
 }
 
 #derive(Eq, @debug.Debug)
@@ -402,6 +406,7 @@ pub struct NetlistReport {
   net_count : Int32
   nets : Array[ExtractedNet]
   poly_to_net : Array[Int32]
+  incomplete_diffusion : Bool
 }
 
 #derive(Eq, @debug.Debug)

@@ -1,12 +1,13 @@
+import argparse
 import base64
 import json
 import math
-import os
 import pathlib
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from datetime import datetime, timezone
 
 import gdstk
 
@@ -16,59 +17,70 @@ REPORT_MD = ROOT / "docs" / "ORACLE_REPORT.md"
 
 
 class BridgeClient:
-    def __init__(self):
-        self.proc = subprocess.Popen(
-            ["node", str(RUNNER_MJS), "--batch"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            cwd=str(ROOT),
-        )
+    def __init__(self, timeout: float = 30):
+        self.timeout = timeout
+        self.stderr = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+        try:
+            self.proc = subprocess.Popen(
+                ["node", str(RUNNER_MJS), "--batch"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self.stderr,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=ROOT,
+            )
+        except OSError:
+            self.stderr.close()
+            raise
+        self.io = ThreadPoolExecutor(max_workers=1)
+
+    def _roundtrip(self, request: str) -> str:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(request + "\n")
+        self.proc.stdin.flush()
+        return self.proc.stdout.readline()
 
     def call(self, engine: str, cmd: int, in_bytes: bytes = b"", arg0: int = 0, arg1: int = -1, arg2: int = 0):
-        req = {
+        request = json.dumps({
             "engine": engine,
             "cmd": cmd,
             "arg0": arg0,
             "arg1": arg1,
             "arg2": arg2,
             "in_b64": base64.b64encode(in_bytes).decode("ascii"),
-        }
-        assert self.proc.stdin is not None
-        assert self.proc.stdout is not None
-        self.proc.stdin.write(json.dumps(req) + "\n")
-        self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
+        })
+        context = f"{engine} cmd={cmd}, input={len(in_bytes)} bytes"
+        try:
+            line = self.io.submit(self._roundtrip, request).result(timeout=self.timeout)
+        except TimeoutError as exc:
+            self.proc.kill()
+            self.proc.wait()
+            raise RuntimeError(f"Bridge timed out after {self.timeout:g}s ({context})") from exc
+        except BrokenPipeError:
+            line = ""
         if not line:
-            err = self.proc.stderr.read() if self.proc.stderr else ""
-            raise RuntimeError(f"Bridge process exited unexpectedly: {err}")
-        resp = json.loads(line)
-        out = base64.b64decode(resp["out_b64"])
-        return resp["status"], out
+            self.proc.wait(timeout=5)
+            self.stderr.seek(0)
+            detail = self.stderr.read(4096).strip()
+            raise RuntimeError(f"Bridge exited ({context}, exit={self.proc.returncode}): {detail}")
+        response = json.loads(line)
+        return response["status"], base64.b64decode(response["out_b64"], validate=True)
 
     def close(self):
-        if self.proc.stdin:
-            self.proc.stdin.close()
-        self.proc.wait(timeout=5)
-
-
-def _is_orth_and_int(poly: gdstk.Polygon, uu_per_dbu: float) -> bool:
-    pts = poly.points
-    n = len(pts)
-    if n < 3:
-        return False
-    for i in range(n):
-        p0 = pts[i]
-        p1 = pts[(i + 1) % n]
-        if abs(p0[0] - p1[0]) > 1e-9 and abs(p0[1] - p1[1]) > 1e-9:
-            return False
-        dx = p0[0] / uu_per_dbu
-        dy = p0[1] / uu_per_dbu
-        if abs(dx - round(dx)) > 1e-4 or abs(dy - round(dy)) > 1e-4:
-            return False
-    return True
+        self.io.shutdown(wait=True)
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        finally:
+            if self.proc.stdout:
+                self.proc.stdout.close()
+            self.stderr.close()
 
 
 def gdstk_layer_areas(cell: gdstk.Cell, uu_per_dbu: float) -> dict[tuple[int, int], float]:
@@ -82,11 +94,11 @@ def gdstk_layer_areas(cell: gdstk.Cell, uu_per_dbu: float) -> dict[tuple[int, in
             by_layer.setdefault(key, []).append(poly)
     areas: dict[tuple[int, int], float] = {}
     for key, polys in by_layer.items():
-        if all(_is_orth_and_int(p, uu_per_dbu) for p in polys):
-            unioned = gdstk.boolean(polys, [], "or", layer=key[0], datatype=key[1])
-            areas[key] = sum(float(u.area()) for u in unioned)
+        if len(polys) == 1:
+            areas[key] = float(polys[0].area())
         else:
-            areas[key] = sum(float(p.area()) for p in polys)
+            unioned = gdstk.boolean(polys, [], "or", precision=uu_per_dbu * 1e-8)
+            areas[key] = sum(float(u.area()) for u in unioned)
     return areas
 
 
@@ -275,30 +287,27 @@ def compare_gdstk_and_moonbit(bridge: BridgeClient, lib: gdstk.Library, target_c
         flat_ref = src_cell.copy(name=f"_FLAT_{target_cell}")
         flat_ref.flatten(apply_repetitions=True)
 
+        # MoonBit's layout bbox excludes text. Use the same geometry-only scope
+        # for the reference even when a file also contains labels.
+        labels = flat_ref.labels
+        assert len(flat_mbt["texts"]) == len(labels), f"[{case_name}/{engine}] text count mismatch"
+        if labels:
+            flat_ref.remove(*labels)
         ref_bb = flat_ref.bounding_box()
         mbt_bb = flat_mbt["bbox"]
+        assert (ref_bb is None) == (mbt_bb is None), f"[{case_name}/{engine}] bbox presence mismatch"
         round_layers = {
             (int(fp.layers[0]), int(fp.datatypes[0]))
             for fp in flat_ref.paths
             if "round" in str(fp.ends)
         }
-        max_bb_err = 0.0
-        if ref_bb is None:
-            assert len(flat_mbt["texts"]) == len(flat_ref.labels)
-        else:
-            if mbt_bb is not None:
-                ref_dbu = (
-                    ref_bb[0][0] / uu_expected,
-                    ref_bb[0][1] / uu_expected,
-                    ref_bb[1][0] / uu_expected,
-                    ref_bb[1][1] / uu_expected,
-                )
-                mbt_dbu = (mbt_bb["min_x"], mbt_bb["min_y"], mbt_bb["max_x"], mbt_bb["max_y"])
-                if len(flat_mbt["polygons"]) > 0 and len(flat_ref.labels) == 0:
-                    max_bb_err = max(abs(a - b) for a, b in zip(mbt_dbu, ref_dbu))
-                    bb_tol = 2.0 if round_layers else 1e-6
-                    assert max_bb_err < bb_tol, f"[{case_name}/{engine}] bbox err {max_bb_err}: {mbt_dbu} vs {ref_dbu}"
-            assert len(flat_mbt["texts"]) == len(flat_ref.labels), f"{case_name} text count mismatch"
+        max_bb_err = None
+        if ref_bb is not None:
+            ref_dbu = tuple(value / uu_expected for corner in ref_bb for value in corner)
+            mbt_dbu = tuple(mbt_bb[key] for key in ("min_x", "min_y", "max_x", "max_y"))
+            max_bb_err = max(abs(a - b) for a, b in zip(mbt_dbu, ref_dbu))
+            bb_tol = 2.0 if round_layers else 1e-6
+            assert max_bb_err < bb_tol, f"[{case_name}/{engine}] bbox err {max_bb_err}: {mbt_dbu} vs {ref_dbu}"
 
         # Per-layer deduplicated area comparison
         ref_areas_user = gdstk_layer_areas(flat_ref, uu_expected)
@@ -719,15 +728,44 @@ def run_suite_e(bridge: BridgeClient):
         names = {n["name"] for n in cw["netlist"]["nets"]}
         assert exp_nets.issubset(names), f"{cname} missing {exp_nets - names} in {names}"
     summary.append(("E07_net_extraction_parity", "0.00e+00", "0.00e+00", "RingOsc+NAND2+SRAM"))
+    # E08: Two terminals on one active strip must stay isolated across Poly.
+    lib = gdstk.Library()
+    cell = lib.new_cell("SPLIT_ACTIVE")
+    cell.add(
+        gdstk.rectangle((0, 0), (2, 0.6), layer=2),
+        gdstk.rectangle((0.9, -0.3), (1.1, 0.9), layer=3),
+        gdstk.rectangle((0.2, 0.2), (0.3, 0.3), layer=6),
+        gdstk.rectangle((1.7, 0.2), (1.8, 0.3), layer=6),
+        gdstk.rectangle((0.1, 0.1), (0.5, 0.5), layer=7),
+        gdstk.rectangle((1.5, 0.1), (1.9, 0.5), layer=7),
+        gdstk.Label("LEFT", (0.25, 0.25), layer=7),
+        gdstk.Label("RIGHT", (1.75, 0.25), layer=7),
+        gdstk.Label("GATE", (1.0, -0.15), layer=3),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        gds = pathlib.Path(td) / "split-active.gds"
+        lib.write_gds(gds)
+        for engine in ("wasm-gc", "js"):
+            status, raw = bridge.call(engine, 12, gds.read_bytes())
+            assert status == 0, f"E08 {engine}: {raw!r}"
+            result = json.loads(raw)
+            netlist = result["netlist"]
+            nets = {net["name"]: net for net in netlist["nets"]}
+            assert netlist["net_count"] == 3 and set(nets) == {"LEFT", "RIGHT", "GATE"}, nets
+            assert {tuple(net["labels"]) for net in nets.values()} == {("LEFT",), ("RIGHT",), ("GATE",)}, nets
+            assert netlist["poly_to_net"][4:6] == [nets["LEFT"]["id"], nets["RIGHT"]["id"]]
+            assert nets["LEFT"]["via_count"] == nets["RIGHT"]["via_count"] == 1
+            assert result["mos"]["gate_count"] == 1
+    summary.append(("E08_split_active_no_short", "—", "—", "LEFT, RIGHT, GATE remain separate"))
     return summary
 
 
-def write_report(rows_a, rows_b, rows_c, rows_d, rows_e):
+def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e):
     max_uu = max(max(r[1]["wasm-gc"]["uu_err"], r[1]["js"]["uu_err"]) for r in rows_a)
     max_bb_exact = max(
         max(r[1]["wasm-gc"]["bbox_err_dbu"], r[1]["js"]["bbox_err_dbu"])
         for r in rows_a
-        if "round_caps" not in r[0]
+        if "round_caps" not in r[0] and r[1]["wasm-gc"]["bbox_err_dbu"] is not None
     )
     max_bb_round = max(
         max(r[1]["wasm-gc"]["bbox_err_dbu"], r[1]["js"]["bbox_err_dbu"])
@@ -737,10 +775,15 @@ def write_report(rows_a, rows_b, rows_c, rows_d, rows_e):
     max_area_a = max(max(r[1]["wasm-gc"]["area_err_user2"], r[1]["js"]["area_err_user2"]) for r in rows_a)
     max_area_b = max(r[2] for r in rows_b)
 
+    module_version = next(
+        line.split('"')[1] for line in (ROOT / "moon.mod").read_text(encoding="utf-8").splitlines()
+        if line.startswith("version =")
+    )
     lines = [
         "# Bidirectional Cross-Validation Report (`ZSY2221/gdsii` vs Python `gdstk`)",
         "",
-        f"- **Date**: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`",
+        f"- **Date**: `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}`",
+        f"- **Module version**: `{module_version}`",
         f"- **External Oracle**: `gdstk {gdstk.__version__}` (Python {sys.version.split()[0]})",
         "- **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)",
         f"- **Result**: **ALL PASSED** (Suite A: {len(rows_a)}/{len(rows_a)}, Suite B: {len(rows_b)}/{len(rows_b)}, Suite C: {len(rows_c)}/{len(rows_c)}, Suite D: {len(rows_d)}/{len(rows_d)}, Suite E: {len(rows_e)}/{len(rows_e)}, 0 errors, 0 panics)",
@@ -760,8 +803,9 @@ def write_report(rows_a, rows_b, rows_c, rows_d, rows_e):
     ]
     for name, res in rows_a:
         w = res["wasm-gc"]
+        bbox = "N/A" if w["bbox_err_dbu"] is None else f"{w['bbox_err_dbu']:.2e}"
         lines.append(
-            f"| `{name}` | {w['cells']} | `{w['uu_err']:.2e}` | `{w['bbox_err_dbu']:.2e}` | `{w['area_err_user2']:.2e}` | PASS (wasm-gc & js) |"
+            f"| `{name}` | {w['cells']} | `{w['uu_err']:.2e}` | `{bbox}` | `{w['area_err_user2']:.2e}` | PASS (wasm-gc & js) |"
         )
     lines += [
         "",
@@ -804,14 +848,23 @@ def write_report(rows_a, rows_b, rows_c, rows_d, rows_e):
         "## Reproduction Command",
         "",
         "```powershell",
-        "tools/oracle/venv/Scripts/python tools/oracle/oracle_runner.py",
+        "python -m pip install -r tools/oracle/requirements.txt",
+        "python tools/oracle/oracle_runner.py --write-report",
         "```",
     ]
-    REPORT_MD.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():
-    bridge = BridgeClient()
+    if not __debug__:
+        raise SystemExit("Run the oracle with assertions enabled (omit python -O).")
+    parser = argparse.ArgumentParser(description="Cross-check the checked-in Web engines against gdstk.")
+    parser.add_argument("--timeout", type=float, default=30, help="seconds per bridge request")
+    parser.add_argument("--write-report", action="store_true", help=f"update {REPORT_MD.name}")
+    args = parser.parse_args()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be positive and finite")
+    bridge = BridgeClient(args.timeout)
     try:
         rows_a = run_suite_a(bridge)
         rows_b = run_suite_b(bridge)
@@ -820,9 +873,10 @@ def main():
         rows_e = run_suite_e(bridge)
     finally:
         bridge.close()
-    write_report(rows_a, rows_b, rows_c, rows_d, rows_e)
+    if args.write_report:
+        write_report(REPORT_MD, rows_a, rows_b, rows_c, rows_d, rows_e)
+        print(f"Report written to {REPORT_MD.relative_to(ROOT)}")
     print(f"ORACLE PASS: SuiteA={len(rows_a)}, SuiteB={len(rows_b)}, SuiteC={len(rows_c)}, SuiteD={len(rows_d)}, SuiteE={len(rows_e)}, gdstk={gdstk.__version__}")
-    print(f"Report written to {REPORT_MD}")
 
 
 if __name__ == "__main__":

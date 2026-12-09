@@ -65,6 +65,7 @@ pub struct NetlistReport {
   net_count : Int32
   nets : Array[ExtractedNet]
   poly_to_net : Array[Int32]
+  incomplete_diffusion : Bool
 }
 
 ///|
@@ -90,6 +91,8 @@ pub struct MosReport {
   pmos_count : Int32
   nmos_count : Int32
   gates : Array[MosGate]
+  rotated_channel_estimates : Bool
+  unchecked_pairs : Int32
 }
 
 ///|
@@ -266,7 +269,13 @@ pub fn extract_nets(
   let n_flat = flat.polygons.length()
   let poly_to_net : Array[Int32] = Array::make(n_flat, -1)
   if n_flat == 0 {
-    return { cell_name, net_count: 0, nets: [], poly_to_net, }
+    return {
+      cell_name,
+      net_count: 0,
+      nets: [],
+      poly_to_net,
+      incomplete_diffusion: false,
+    }
   }
   let via_set : Map[(Int32, Int32), Bool] = Map([])
   let cond_set : Map[(Int32, Int32), Bool] = Map([])
@@ -308,8 +317,34 @@ pub fn extract_nets(
       }
     }
   }
+  let mut incomplete_diffusion = false
   if split_active && !active_raw.is_empty() {
-    let diff_islands = boolean_sub_f(active_raw, poly_raw)
+    let unsnappable_poly = poly_raw.filter(fn(points) {
+      try_snap_orth_points(points) is None
+    })
+    let supported_active : Array[Array[PointF]] = []
+    if active_raw.length().to_int64() * unsnappable_poly.length().to_int64() >
+      1_000_000L {
+      raise GdsError::InvalidGeometry(
+        "Connectivity exceeds the diffusion candidate limit",
+      )
+    }
+    for points in active_raw {
+      if try_snap_orth_points(points) is None ||
+        unsnappable_poly.any(fn(gate) {
+          match (polygon_bbox(points), polygon_bbox(gate)) {
+            (Some(a), Some(b)) => bboxes_touch_or_overlap(a, b)
+            _ => false
+          }
+        }) {
+        incomplete_diffusion = true
+      } else {
+        supported_active.push(points)
+      }
+    }
+    check_polygon_work(supported_active)
+    check_polygon_work(poly_raw)
+    let diff_islands = boolean_sub_f(supported_active, poly_raw)
     for island in diff_islands {
       if BBox::from_points(island) is Some(bb) {
         nodes.push({
@@ -324,7 +359,13 @@ pub fn extract_nets(
     }
   }
   if nodes.is_empty() {
-    return { cell_name, net_count: 0, nets: [], poly_to_net, }
+    return {
+      cell_name,
+      net_count: 0,
+      nets: [],
+      poly_to_net,
+      incomplete_diffusion,
+    }
   }
   let chip_span = match flat.bbox {
     Some(cb) => if cb.width() > cb.height() { cb.width() } else { cb.height() }
@@ -444,7 +485,13 @@ pub fn extract_nets(
     }
   }
   if valid_roots.is_empty() {
-    return { cell_name, net_count: 0, nets: [], poly_to_net, }
+    return {
+      cell_name,
+      net_count: 0,
+      nets: [],
+      poly_to_net,
+      incomplete_diffusion,
+    }
   }
   // 4. Bind TEXT labels by layer & proximity
   let nodes_by_layer_num : Map[Int32, Array[Int32]] = Map([])
@@ -617,11 +664,105 @@ pub fn extract_nets(
       bbox: net.bbox,
     })
   }
-  { cell_name, net_count: final_nets.length(), nets: final_nets, poly_to_net, }
+  {
+    cell_name,
+    net_count: final_nets.length(),
+    nets: final_nets,
+    poly_to_net,
+    incomplete_diffusion,
+  }
 }
 
 ///|
-/// Derives MOS transistor gate channels via `boolean_and_f(Active, Poly)` and
+priv struct GateBasis {
+  origin : PointF
+  x : Double
+  y : Double
+}
+
+///|
+fn GateBasis::project(self : GateBasis, p : PointF) -> PointF {
+  let dx = p.x - self.origin.x
+  let dy = p.y - self.origin.y
+  PointF::new(self.x * dx + self.y * dy, self.x * dy - self.y * dx)
+}
+
+///|
+fn GateBasis::unproject(self : GateBasis, x : Double, y : Double) -> PointF {
+  PointF::new(
+    self.origin.x + self.x * x - self.y * y,
+    self.origin.y + self.y * x + self.x * y,
+  )
+}
+
+///|
+/// Checks rectangles sharing an orientation, including fractional DBU pitches.
+/// A missing result means this pair cannot be classified by this method.
+fn oriented_channel(
+  active : Array[PointF],
+  poly : Array[PointF],
+) -> (Array[PointF], Double, Double)? {
+  guard poly.length() >= 4 else { return None }
+  let origin = poly[0]
+  let mut axis : PointF? = None
+  for p in poly {
+    let dx = p.x - origin.x
+    let dy = p.y - origin.y
+    let len = (dx * dx + dy * dy).sqrt()
+    if len > 1.0e-6 {
+      axis = Some(PointF::new(dx / len, dy / len))
+      break
+    }
+  }
+  guard axis is Some(direction) else { return None }
+  let basis : GateBasis = { origin, x: direction.x, y: direction.y, }
+  let ap = active.map(fn(p) { basis.project(p) })
+  let pp = poly.map(fn(p) { basis.project(p) })
+  guard polygon_bbox(ap) is Some(ab) && polygon_bbox(pp) is Some(pb) else {
+    return None
+  }
+  if !is_axis_rect_pts(ap, ab) || !is_axis_rect_pts(pp, pb) {
+    return None
+  }
+  let x0 = if ab.min_x > pb.min_x { ab.min_x } else { pb.min_x }
+  let y0 = if ab.min_y > pb.min_y { ab.min_y } else { pb.min_y }
+  let x1 = if ab.max_x < pb.max_x { ab.max_x } else { pb.max_x }
+  let y1 = if ab.max_y < pb.max_y { ab.max_y } else { pb.max_y }
+  let w = x1 - x0
+  let h = y1 - y0
+  if w <= 1.0e-6 || h <= 1.0e-6 {
+    return Some(([], 0.0, 0.0))
+  }
+  let extends_x = pb.width() > w + 1.0e-6
+  let extends_y = pb.height() > h + 1.0e-6
+  let (width, length) = if extends_x != extends_y {
+    if extends_x {
+      (w, h)
+    } else {
+      (h, w)
+    }
+  } else if w >= h {
+    (w, h)
+  } else {
+    (h, w)
+  }
+  Some(
+    (
+      [
+        basis.unproject(x0, y0),
+        basis.unproject(x1, y0),
+        basis.unproject(x1, y1),
+        basis.unproject(x0, y1),
+        basis.unproject(x0, y0),
+      ],
+      width,
+      length,
+    ),
+  )
+}
+
+///|
+/// Derives MOS channels from orthogonal intersections and estimates channels\n/// for co-oriented rotated rectangles. Unchecked candidate pairs are counted.\n/// Classifies channels and
 /// classifies each channel as `PMOS` / `NMOS` / `MOS` with physical `W`, `L`,
 /// `W/L`, and area metrics.
 ///
@@ -672,12 +813,62 @@ pub fn extract_mos_gates(
       pmos_count: 0,
       nmos_count: 0,
       gates: [],
+      rotated_channel_estimates: false,
+      unchecked_pairs: 0,
     }
   }
   let poly_raw = poly_polys.map(fn(x) { x.0 })
-  let gate_geoms = boolean_and_f(active_polys, poly_raw)
+  check_polygon_work(active_polys)
+  check_polygon_work(poly_raw)
+  let gate_geoms : Array[(Array[PointF], (Double, Double)?)] = boolean_and_f(
+    active_polys, poly_raw,
+  ).map(fn(points) { (points, None) })
+  let mut unchecked_pairs = 0
+  let mut rotated_channel_estimates = false
+  let candidates = poly_polys.map(fn(item) {
+    (item.0, item.1, try_snap_orth_points(item.0) is Some(_))
+  })
+  let has_unaligned_poly = candidates.any(fn(item) { !item.2 })
+  let mut candidate_tests = 0
+  for active in active_polys {
+    let aligned = try_snap_orth_points(active) is Some(_)
+    if aligned && !has_unaligned_poly {
+      continue
+    }
+    guard polygon_bbox(active) is Some(active_box) else { continue }
+    for poly in candidates {
+      candidate_tests = candidate_tests + 1
+      if candidate_tests > 1_000_000 {
+        raise GdsError::InvalidGeometry(
+          "MOS recognition exceeds the rotated candidate limit",
+        )
+      }
+      if (aligned && poly.2) || !bboxes_touch_or_overlap(active_box, poly.1) {
+        continue
+      }
+      match oriented_channel(active, poly.0) {
+        Some((points, w, l)) =>
+          if !points.is_empty() {
+            let repeated = gate_geoms.any(fn(existing) {
+              existing.1 is Some(_) &&
+              points.all(fn(p) {
+                existing.0.any(fn(q) {
+                  (p.x - q.x).abs() <= 1.0e-6 && (p.y - q.y).abs() <= 1.0e-6
+                })
+              })
+            })
+            if !repeated {
+              gate_geoms.push((points, Some((w, l))))
+              rotated_channel_estimates = true
+            }
+          }
+        None => unchecked_pairs = unchecked_pairs + 1
+      }
+    }
+  }
   let raw_gates : Array[MosGate] = []
-  for gp in gate_geoms {
+  for entry in gate_geoms {
+    let (gp, dimensions) = entry
     guard BBox::from_points(gp) is Some(bb) else { continue }
     let area = polygon_area(gp)
     if area <= 1.0e-6 {
@@ -716,7 +907,9 @@ pub fn extract_mos_gates(
     }
     let bw = bb.width()
     let bh = bb.height()
-    let (w_dbu, l_dbu) = if poly_vertical && !poly_horizontal {
+    let (w_dbu, l_dbu) = if dimensions is Some(size) {
+      size
+    } else if poly_vertical && !poly_horizontal {
       (bh, bw)
     } else if poly_horizontal && !poly_vertical {
       (bw, bh)
@@ -770,5 +963,7 @@ pub fn extract_mos_gates(
     pmos_count: pmos_cnt,
     nmos_count: nmos_cnt,
     gates,
+    rotated_channel_estimates,
+    unchecked_pairs,
   }
 }

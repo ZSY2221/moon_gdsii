@@ -144,37 +144,40 @@ pub fn build_cell_dag(lib : GdsLibrary) -> CellDag {
   }
   // 3-color DFS: 0 = unvisited, 1 = visiting (on stack), 2 = done
   let color : Map[String, Int32] = Map([])
-  let stack : Array[String] = []
   let cycles : Array[Array[String]] = []
-  fn dfs(u : String) -> Unit {
-    color[u] = 1
-    stack.push(u)
-    let neighbors = adj.get(u).unwrap_or([])
-    for v in neighbors {
-      let c = color.get(v).unwrap_or(0)
-      if c == 1 {
-        let cyc : Array[String] = []
-        let mut start = false
-        for s in stack {
-          if s == v {
-            start = true
-          }
-          if start {
-            cyc.push(s)
-          }
-        }
-        cyc.push(v)
-        cycles.push(cyc)
-      } else if c == 0 {
-        dfs(v)
-      }
-    }
-    let _ = stack.pop()
-    color[u] = 2
-  }
   for cname in cell_names {
-    if color.get(cname).unwrap_or(0) == 0 {
-      dfs(cname)
+    if color.contains(cname) {
+      continue
+    }
+    // Each frame holds the next outgoing edge of an active cell.
+    let pending : Array[(String, Int32)] = [(cname, 0)]
+    let active_index : Map[String, Int32] = Map([])
+    color[cname] = 1
+    active_index[cname] = 0
+    while !pending.is_empty() {
+      let i = pending.length() - 1
+      let (u, edge) = pending[i]
+      let neighbors = adj.get(u).unwrap_or([])
+      if edge >= neighbors.length() {
+        let _ = pending.pop()
+        active_index.remove(u)
+        color[u] = 2
+        continue
+      }
+      pending[i] = (u, edge + 1)
+      let v = neighbors[edge]
+      if active_index.get(v) is Some(start) {
+        let cycle : Array[String] = []
+        for j = start; j < pending.length(); j = j + 1 {
+          cycle.push(pending[j].0)
+        }
+        cycle.push(v)
+        cycles.push(cycle)
+      } else if !color.contains(v) {
+        color[v] = 1
+        active_index[v] = pending.length()
+        pending.push((v, 0))
+      }
     }
   }
   { cells: cell_names, top_cells, edges, dangling_refs, cycles, }
@@ -221,7 +224,17 @@ pub fn path_to_polygon(
   path : Path,
   round_segments~ : Int32 = 16,
 ) -> Array[PointF] {
-  let half_w = path.width.abs().to_double() * 0.5
+  stroke_path(path, path.width.to_double().abs(), round_segments)
+}
+
+///|
+fn stroke_path(
+  path : Path,
+  width : Double,
+  round_segments : Int32,
+) -> Array[PointF] {
+  let round_segments = if round_segments > 1024 { 1024 } else { round_segments }
+  let half_w = width * 0.5
   if half_w <= 0.0 || path.points.length() < 2 {
     return []
   }
@@ -471,9 +484,71 @@ fn update_bbox_points(cur : BBox?, pts : Array[PointF]) -> BBox? {
 }
 
 ///|
-/// Recursively flattens `cell_name` into world-space DBU polygons and text labels,
+priv struct PlacedTransform {
+  affine : Transform2D
+  mag : Double
+  angle : Double
+  mirrored : Bool
+}
+
+///|
+fn place_reference(
+  parent : PlacedTransform,
+  flags : Strans?,
+  mag : Double?,
+  angle : Double?,
+  local_origin : PointF,
+) -> PlacedTransform raise GdsError {
+  let flags = flags.unwrap_or(Strans::default())
+  let local_scale = mag.unwrap_or(1.0)
+  let local_angle = angle.unwrap_or(0.0)
+  let world_mag = if flags.abs_mag {
+    local_scale
+  } else {
+    parent.mag * local_scale
+  }
+  let world_angle = if flags.abs_angle {
+    local_angle
+  } else if parent.mirrored {
+    parent.angle - local_angle
+  } else {
+    parent.angle + local_angle
+  }
+  let origin = parent.affine.apply(local_origin)
+  if !world_mag.is_finite() ||
+    world_mag <= 0.0 ||
+    !world_angle.is_finite() ||
+    !origin.x.is_finite() ||
+    !origin.y.is_finite() {
+    raise GdsError::InvalidGeometry(
+      "Invalid or overflowing hierarchy transform",
+    )
+  }
+  let mirrored = parent.mirrored != flags.reflection_x
+  let world_angle = world_angle % 360.0
+  let affine = Transform2D::from_gds(
+    Some(Strans::new(reflection_x=mirrored)),
+    Some(world_mag),
+    Some(world_angle),
+    origin,
+  )
+  { affine, mag: world_mag, angle: world_angle, mirrored, }
+}
+
+///|
+priv struct FlattenFrame {
+  cell : GdsCell
+  transform : PlacedTransform
+  mut element : Int32
+  mut array_instance : Int64
+}
+
+///|
+/// Flattens `cell_name` into world-space DBU polygons and text labels,
 /// resolving `SREF` and `AREF` transforms, catching cyclic references, and
-/// optionally converting `PATH` centerlines to polygon outlines.
+/// optionally converting PATH centerlines to polygon outlines.
+/// Raises InvalidGeometry when the safety limits on depth, expanded instances,
+/// elements, or vertices are exceeded.
 ///
 /// ```mbt check
 /// test {
@@ -500,150 +575,195 @@ pub fn flatten_cell(
       cell_map[c.name] = c
     }
   }
-  if !cell_map.contains(cell_name) {
-    raise GdsError::DanglingReference("<root>", cell_name)
+  let root = match cell_map.get(cell_name) {
+    Some(cell) => cell
+    None => raise GdsError::DanglingReference("<root>", cell_name)
   }
+  let identity : PlacedTransform = {
+    affine: Transform2D::identity(),
+    mag: 1.0,
+    angle: 0.0,
+    mirrored: false,
+  }
+  let stack : Array[FlattenFrame] = [
+    { cell: root, transform: identity, element: 0, array_instance: 0L, },
+  ]
+  let active : Map[String, Int32] = Map([])
+  active[cell_name] = 0
   let polygons : Array[FlatPolygon] = []
   let texts : Array[FlatText] = []
   let mut bbox : BBox? = None
-  let active_stack : Array[String] = []
-  let active_set : Map[String, Bool] = Map([])
-  fn visit(
-    cname : String,
-    caller : String,
-    cur_t : Transform2D,
-    depth : Int32,
+  let instance_limit = 100_000
+  let mut instances = 1
+  let mut elements = 0
+  let mut vertices = 0
+  fn emit(
+    layer : Int32,
+    datatype : Int32,
+    pts : Array[PointF],
+    source_cell : String,
   ) -> Unit raise GdsError {
-    if active_set.contains(cname) {
+    if pts.length() > 2_000_000 - vertices {
+      raise GdsError::InvalidGeometry(
+        "Flattened geometry exceeds 2000000 vertices",
+      )
+    }
+    for p in pts {
+      if !p.x.is_finite() || !p.y.is_finite() {
+        raise GdsError::InvalidGeometry(
+          "Non-finite flattened coordinates in " + source_cell,
+        )
+      }
+    }
+    vertices = vertices + pts.length()
+    bbox = update_bbox_points(bbox, pts)
+    polygons.push({ layer, datatype, points: pts, source_cell, })
+  }
+  fn follow(
+    name : String,
+    caller : String,
+    transform : PlacedTransform,
+  ) -> Unit raise GdsError {
+    if active.get(name) is Some(start) {
       if options.break_cycles {
         return
       }
-      let cyc : Array[String] = []
-      let mut copy = false
-      for s in active_stack {
-        if s == cname {
-          copy = true
-        }
-        if copy {
-          cyc.push(s)
-        }
+      let cycle : Array[String] = []
+      for i = start; i < stack.length(); i = i + 1 {
+        cycle.push(stack[i].cell.name)
       }
-      cyc.push(cname)
-      raise GdsError::CyclicReference(cyc)
+      cycle.push(name)
+      raise GdsError::CyclicReference(cycle)
     }
-    let cell = match cell_map.get(cname) {
-      Some(c) => c
-      None =>
-        if options.allow_dangling {
-          return
-        } else {
-          raise GdsError::DanglingReference(caller, cname)
-        }
-    }
-    active_stack.push(cname)
-    active_set[cname] = true
-    for elem in cell.elements {
-      match elem {
-        Boundary(b) =>
-          if layer_allowed(options.layer_filter, b.layer, b.datatype) {
-            let pts = transform_points(cur_t, b.points)
-            bbox = update_bbox_points(bbox, pts)
-            polygons.push({
-              layer: b.layer,
-              datatype: b.datatype,
-              points: pts,
-              source_cell: cname,
-            })
-          }
-        Box(bx) =>
-          if layer_allowed(options.layer_filter, bx.layer, bx.boxtype) {
-            let pts = transform_points(cur_t, bx.points)
-            bbox = update_bbox_points(bbox, pts)
-            polygons.push({
-              layer: bx.layer,
-              datatype: bx.boxtype,
-              points: pts,
-              source_cell: cname,
-            })
-          }
-        Path(p) =>
-          if options.include_paths_as_polygons &&
-            layer_allowed(options.layer_filter, p.layer, p.datatype) {
-            let local_poly = path_to_polygon(
-              p,
-              round_segments=options.round_segments,
-            )
-            if !local_poly.is_empty() {
-              let pts = transform_points_f(cur_t, local_poly)
-              bbox = update_bbox_points(bbox, pts)
-              polygons.push({
-                layer: p.layer,
-                datatype: p.datatype,
-                points: pts,
-                source_cell: cname,
-              })
-            }
-          }
-        Text(t) =>
-          if layer_allowed(options.layer_filter, t.layer, t.texttype) {
-            let pos = cur_t.apply({
-              x: t.origin.x.to_double(),
-              y: t.origin.y.to_double(),
-            })
-            texts.push({
-              layer: t.layer,
-              texttype: t.texttype,
-              position: pos,
-              text: t.text,
-              angle: t.angle.unwrap_or(0.0),
-              mag: t.mag.unwrap_or(1.0),
-            })
-          }
-        Sref(s) =>
-          if options.max_depth < 0 || depth < options.max_depth {
-            let child_t = Transform2D::from_gds(s.strans, s.mag, s.angle, {
-              x: s.origin.x.to_double(),
-              y: s.origin.y.to_double(),
-            })
-            visit(s.sname, cname, cur_t.compose(child_t), depth + 1)
-          }
-        Aref(a) =>
-          if (options.max_depth < 0 || depth < options.max_depth) &&
-            a.cols > 0 &&
-            a.rows > 0 {
-            let c_f = a.cols.to_double()
-            let r_f = a.rows.to_double()
-            let ox = a.origin.x.to_double()
-            let oy = a.origin.y.to_double()
-            let col_dx = (a.col_end.x.to_double() - ox) / c_f
-            let col_dy = (a.col_end.y.to_double() - oy) / c_f
-            let row_dx = (a.row_end.x.to_double() - ox) / r_f
-            let row_dy = (a.row_end.y.to_double() - oy) / r_f
-            for ic = 0; ic < a.cols; ic = ic + 1 {
-              let ic_f = ic.to_double()
-              for ir = 0; ir < a.rows; ir = ir + 1 {
-                let ir_f = ir.to_double()
-                let inst_origin = PointF::new(
-                  ox + ic_f * col_dx + ir_f * row_dx,
-                  oy + ic_f * col_dy + ir_f * row_dy,
-                )
-                let child_t = Transform2D::from_gds(
-                  a.strans,
-                  a.mag,
-                  a.angle,
-                  inst_origin,
-                )
-                visit(a.sname, cname, cur_t.compose(child_t), depth + 1)
-              }
-            }
-          }
-        Node(_) => ()
+    guard cell_map.get(name) is Some(cell) else {
+      if options.allow_dangling {
+        return
       }
+      raise GdsError::DanglingReference(caller, name)
     }
-    let _ = active_stack.pop()
-    active_set.remove(cname)
+    if stack.length() > 8192 {
+      raise GdsError::InvalidGeometry(
+        "Hierarchy exceeds depth limit of 8192 at " + name,
+      )
+    }
+    if instances >= instance_limit {
+      raise GdsError::InvalidGeometry(
+        "Hierarchy exceeds 100000 expanded instances",
+      )
+    }
+    instances = instances + 1
+    active[name] = stack.length()
+    stack.push({ cell, transform, element: 0, array_instance: 0L, })
   }
-  visit(cell_name, "<root>", Transform2D::identity(), 0)
+  while !stack.is_empty() {
+    let frame = stack[stack.length() - 1]
+    let cell = frame.cell
+    let cname = cell.name
+    if frame.element >= cell.elements.length() {
+      let _ = stack.pop()
+      active.remove(cname)
+      continue
+    }
+    elements = elements + 1
+    if elements > 1_000_000 {
+      raise GdsError::InvalidGeometry(
+        "Hierarchy exceeds 1000000 element visits",
+      )
+    }
+    let can_descend = options.max_depth < 0 ||
+      stack.length() - 1 < options.max_depth
+    let placement = frame.transform
+    let cur_t = placement.affine
+    let elem = cell.elements[frame.element]
+    if elem is Aref(a) && can_descend && a.cols > 0 && a.rows > 0 {
+      let count = a.cols.to_int64() * a.rows.to_int64()
+      let index = frame.array_instance
+      if index == 0L && count > (instance_limit - instances).to_int64() {
+        raise GdsError::InvalidGeometry(
+          "AREF " + a.sname + " exceeds the remaining instance budget",
+        )
+      }
+      frame.array_instance = index + 1L
+      if frame.array_instance == count {
+        frame.array_instance = 0L
+        frame.element = frame.element + 1
+      }
+      let col = (index / a.rows.to_int64()).to_double() / a.cols.to_double()
+      let row = (index % a.rows.to_int64()).to_double() / a.rows.to_double()
+      let x = a.origin.x.to_double()
+      let y = a.origin.y.to_double()
+      let origin = PointF::new(
+        x +
+        col * (a.col_end.x.to_double() - x) +
+        row * (a.row_end.x.to_double() - x),
+        y +
+        col * (a.col_end.y.to_double() - y) +
+        row * (a.row_end.y.to_double() - y),
+      )
+      follow(
+        a.sname,
+        cname,
+        place_reference(placement, a.strans, a.mag, a.angle, origin),
+      )
+      continue
+    }
+    frame.element = frame.element + 1
+    match elem {
+      Boundary(b) =>
+        if layer_allowed(options.layer_filter, b.layer, b.datatype) {
+          emit(b.layer, b.datatype, transform_points(cur_t, b.points), cname)
+        }
+      Box(b) =>
+        if layer_allowed(options.layer_filter, b.layer, b.boxtype) {
+          emit(b.layer, b.boxtype, transform_points(cur_t, b.points), cname)
+        }
+      Path(p) =>
+        if options.include_paths_as_polygons &&
+          layer_allowed(options.layer_filter, p.layer, p.datatype) {
+          let width = p.width.to_double().abs()
+          let local_width = if p.width < 0 {
+            width / placement.mag
+          } else {
+            width
+          }
+          let contour = stroke_path(p, local_width, options.round_segments)
+          if !contour.is_empty() {
+            emit(p.layer, p.datatype, transform_points_f(cur_t, contour), cname)
+          }
+        }
+      Text(t) =>
+        if layer_allowed(options.layer_filter, t.layer, t.texttype) {
+          let world = place_reference(
+            placement,
+            t.strans,
+            t.mag,
+            t.angle,
+            PointF::new(t.origin.x.to_double(), t.origin.y.to_double()),
+          )
+          texts.push({
+            layer: t.layer,
+            texttype: t.texttype,
+            text: t.text,
+            position: PointF::new(world.affine.tx, world.affine.ty),
+            angle: world.angle,
+            mag: world.mag,
+          })
+        }
+      Sref(r) =>
+        if can_descend {
+          let origin = PointF::new(
+            r.origin.x.to_double(),
+            r.origin.y.to_double(),
+          )
+          follow(
+            r.sname,
+            cname,
+            place_reference(placement, r.strans, r.mag, r.angle, origin),
+          )
+        }
+      Aref(_) | Node(_) => ()
+    }
+  }
   { name: cell_name, polygons, texts, bbox, }
 }
 
@@ -673,10 +793,17 @@ pub fn polygon_area(points : Array[PointF]) -> Double {
   if n < 3 {
     return 0.0
   }
+  let anchor = points[0]
   let mut sum = 0.0
-  for i = 0; i < n; i = i + 1 {
-    let j = (i + 1) % n
-    sum = sum + points[i].x * points[j].y - points[j].x * points[i].y
+  let mut correction = 0.0
+  for i = 1; i < n - 1; i = i + 1 {
+    let a = points[i]
+    let b = points[i + 1]
+    let cross = (a.x - anchor.x) * (b.y - anchor.y) -
+      (b.x - anchor.x) * (a.y - anchor.y)
+    let next = sum + (cross - correction)
+    correction = next - sum - (cross - correction)
+    sum = next
   }
   (sum * 0.5).abs()
 }
@@ -743,6 +870,145 @@ fn clip_polygon_to_bbox(pts : Array[PointF], rect : BBox) -> Array[PointF] {
     { x: a.x + t * (b.x - a.x), y: rect.max_y, }
   })
   ring
+}
+
+///|
+fn check_polygon_work(polygons : Array[Array[PointF]]) -> Unit raise GdsError {
+  let xs : Map[Double, Bool] = Map([])
+  let mut vertices = 0L
+  for polygon in polygons {
+    vertices = vertices + polygon.length().to_int64()
+    for point in polygon {
+      xs[point.x] = true
+    }
+  }
+  if vertices * xs.length().to_int64() > 80_000_000L {
+    raise GdsError::InvalidGeometry(
+      "Polygon slab analysis exceeds the work limit",
+    )
+  }
+}
+
+///|
+priv struct CoverageEdge {
+  ring : Int32
+  left : PointF
+  right : PointF
+}
+
+///|
+fn CoverageEdge::y_at(self : CoverageEdge, x : Double) -> Double {
+  let t = (x - self.left.x) / (self.right.x - self.left.x)
+  self.left.y + t * (self.right.y - self.left.y)
+}
+
+///|
+/// Integrates the union of even-odd vertical spans. Between vertex and edge
+/// crossing X coordinates the span endpoints are linear, so midpoint integration
+/// gives the area of each slab. Orthogonal layers use the integer fast path.
+fn sweep_union_area(polygons : Array[Array[PointF]]) -> Double raise GdsError {
+  if polygons.length() <= 1 {
+    return if polygons.is_empty() { 0.0 } else { polygon_area(polygons[0]) }
+  }
+  let edges : Array[CoverageEdge] = []
+  let xs : Array[Double] = []
+  for ring, points in polygons {
+    if points.length() < 3 {
+      continue
+    }
+    for i, a in points {
+      let b = points[(i + 1) % points.length()]
+      if a.x != b.x {
+        let (left, right) = if a.x < b.x { (a, b) } else { (b, a) }
+        edges.push({ ring, left, right, })
+        xs.push(left.x)
+        xs.push(right.x)
+      }
+    }
+  }
+  if edges.length() > 4096 {
+    raise GdsError::InvalidGeometry(
+      "Non-orthogonal union exceeds 4096 sweep edges",
+    )
+  }
+  edges.sort_by(fn(a, b) { a.left.x.compare(b.left.x) })
+  for i, a in edges {
+    for j = i + 1; j < edges.length(); j = j + 1 {
+      let b = edges[j]
+      let lo = b.left.x
+      let hi = if a.right.x < b.right.x { a.right.x } else { b.right.x }
+      if lo >= a.right.x {
+        break
+      }
+      let d0 = a.y_at(lo) - b.y_at(lo)
+      let d1 = a.y_at(hi) - b.y_at(hi)
+      if (d0 < 0.0 && d1 > 0.0) || (d0 > 0.0 && d1 < 0.0) {
+        xs.push(lo + (hi - lo) * (d0 / (d0 - d1)))
+        if xs.length().to_int64() * edges.length().to_int64() > 20_000_000L {
+          raise GdsError::InvalidGeometry(
+            "Non-orthogonal union exceeds the intersection work limit",
+          )
+        }
+      }
+    }
+  }
+  xs.sort_by(fn(a, b) { a.compare(b) })
+  let mut area = 0.0
+  for i = 1; i < xs.length(); i = i + 1 {
+    let lo = xs[i - 1]
+    let width = xs[i] - lo
+    if width <= 0.0 {
+      continue
+    }
+    let mid = lo + width * 0.5
+    let crossings : Map[Int32, Array[Double]] = Map([])
+    for edge in edges {
+      if mid >= edge.left.x && mid < edge.right.x {
+        let y = edge.y_at(mid)
+        match crossings.get(edge.ring) {
+          Some(values) => values.push(y)
+          None => crossings[edge.ring] = [y]
+        }
+      }
+    }
+    let spans : Array[(Double, Double)] = []
+    for _, values in crossings {
+      values.sort_by(fn(a, b) { a.compare(b) })
+      for j = 0; j + 1 < values.length(); j = j + 2 {
+        spans.push((values[j], values[j + 1]))
+      }
+    }
+    spans.sort_by(fn(a, b) { a.0.compare(b.0) })
+    if spans.is_empty() {
+      continue
+    }
+    let mut end = spans[0].0
+    let mut height = 0.0
+    for span in spans {
+      if span.1 > end {
+        let start = if span.0 > end { span.0 } else { end }
+        height = height + (span.1 - start)
+        end = span.1
+      }
+    }
+    area = area + width * height
+  }
+  area
+}
+
+///|
+fn coverage_area(
+  polygons : Array[Array[PointF]],
+  needs_sweep : Bool,
+) -> Double raise GdsError {
+  if needs_sweep {
+    return sweep_union_area(polygons)
+  }
+  let mut area = 0.0
+  for polygon in polygons {
+    area = area + polygon_area(polygon)
+  }
+  area
 }
 
 ///|
@@ -826,7 +1092,7 @@ fn select_cmp_target_layer(
 }
 
 ///|
-/// Computes deduplicated per-layer polygon areas (via single-layer `union_layer_f`),
+/// Computes union areas per layer using integer Boolean operations and a\n/// floating-point sweep for polygons that cannot be snapped to integer DBU,
 /// chip bounding box, overall pattern density, and a `tile_cols * tile_rows`
 /// single-layer CMP local tile density grid strictly in `0.0..=1.0`, checking
 /// against the `20%–75%` foundry uniformity window.
@@ -847,6 +1113,11 @@ pub fn analyze_density(
   allow_dangling~ : Bool = false,
   break_cycles~ : Bool = false,
 ) -> DensityReport raise GdsError {
+  if tile_cols > 0 &&
+    tile_rows > 0 &&
+    tile_cols.to_int64() * tile_rows.to_int64() > 4096L {
+    raise GdsError::InvalidGeometry("CMP grid exceeds 4096 tiles")
+  }
   let flat = flatten_cell(
     lib,
     cell_name,
@@ -886,23 +1157,28 @@ pub fn analyze_density(
       a.1.compare(b.1)
     }
   })
-  let merged_by_layer : Map[(Int32, Int32), Array[(Array[PointF], BBox)]] = Map([],
-  )
+  let merged_by_layer : Map[
+    (Int32, Int32),
+    (Array[(Array[PointF], BBox)], Bool),
+  ] = Map([])
   let layers : Array[LayerDensityStat] = Array(capacity=keys.length())
   for k in keys {
     let raw_polys = layer_polys.get(k).unwrap_or([])
+    check_polygon_work(raw_polys)
+    let needs_sweep = raw_polys.any(fn(points) {
+      try_snap_orth_points(points) is None
+    })
     let merged = union_layer_f(raw_polys)
     let merged_with_bb : Array[(Array[PointF], BBox)] = Array(
       capacity=merged.length(),
     )
-    let mut a_dbu2 = 0.0
+    let a_dbu2 = coverage_area(merged, needs_sweep)
     for mp in merged {
-      a_dbu2 = a_dbu2 + polygon_area(mp)
       if BBox::from_points(mp) is Some(pb) {
         merged_with_bb.push((mp, pb))
       }
     }
-    merged_by_layer[k] = merged_with_bb
+    merged_by_layer[k] = (merged_with_bb, needs_sweep)
     let a_um2 = a_dbu2 * dbu2_to_um2
     let ratio = if chip_area_dbu2 > 0.0 {
       clamp01(a_dbu2 / chip_area_dbu2)
@@ -920,9 +1196,18 @@ pub fn analyze_density(
     })
   }
   let selected_cmp = select_cmp_target_layer(cmp_layer, keys)
-  let cmp_items : Array[(Array[PointF], BBox)] = match selected_cmp {
-    Some(k) => merged_by_layer.get(k).unwrap_or([])
-    None => []
+  let (cmp_items, needs_sweep) = match selected_cmp {
+    Some(k) => merged_by_layer.get(k).unwrap_or(([], false))
+    None => ([], false)
+  }
+  let mut cmp_vertices = 0L
+  for item in cmp_items {
+    cmp_vertices = cmp_vertices + item.0.length().to_int64()
+  }
+  if tile_cols > 0 &&
+    tile_rows > 0 &&
+    cmp_vertices * tile_cols.to_int64() * tile_rows.to_int64() > 30_000_000L {
+    raise GdsError::InvalidGeometry("CMP clipping exceeds the tile work limit")
   }
   let tiles : Array[TileDensity] = []
   let mut max_tile = 0.0
@@ -942,7 +1227,7 @@ pub fn analyze_density(
         let x0 = cb.min_x + c.to_double() * tw
         let x1 = if c == tile_cols - 1 { cb.max_x } else { x0 + tw }
         let tbox = BBox::new(x0, y0, x1, y1)
-        let mut covered = 0.0
+        let clipped_polygons : Array[Array[PointF]] = []
         for item in cmp_items {
           let (pts, pb) = item
           if pb.max_x < tbox.min_x ||
@@ -952,8 +1237,11 @@ pub fn analyze_density(
             continue
           }
           let clipped = clip_polygon_to_bbox(pts, tbox)
-          covered = covered + polygon_area(clipped)
+          if clipped.length() >= 3 {
+            clipped_polygons.push(clipped)
+          }
         }
+        let covered = coverage_area(clipped_polygons, needs_sweep)
         let ratio = if tile_area > 0.0 {
           clamp01(covered / tile_area)
         } else {
@@ -1041,6 +1329,23 @@ pub fn filter_library_layers(
 }
 
 ///|
+fn fits_int32(value : Double) -> Bool {
+  value >= -2147483648.0 && value <= 2147483647.0
+}
+
+///|
+fn export_point(point : PointF) -> Point raise GdsError {
+  let x = point.x.round()
+  let y = point.y.round()
+  if !fits_int32(x) || !fits_int32(y) {
+    raise GdsError::InvalidGeometry(
+      "Flattened coordinate is outside the GDSII INT4 range",
+    )
+  }
+  Point::new(x.to_int(), y.to_int())
+}
+
+///|
 /// Converts a `FlattenedCell` (optionally clipped to `clip_bbox`) back into a
 /// single-cell `GdsLibrary` ready for `encode_library` GDSII export.
 pub fn clip_flattened_to_library(
@@ -1049,7 +1354,7 @@ pub fn clip_flattened_to_library(
   meters_per_dbu : Double,
   lib_name~ : String = "EXPORT_LIB",
   clip_bbox~ : BBox? = None,
-) -> GdsLibrary {
+) -> GdsLibrary raise GdsError {
   let elems : Array[GdsElement] = []
   for poly in flat.polygons {
     let final_pts = match clip_bbox {
@@ -1059,14 +1364,22 @@ pub fn clip_flattened_to_library(
     if final_pts.length() >= 3 {
       let int_pts : Array[Point] = Array(capacity=final_pts.length() + 1)
       for p in final_pts {
-        int_pts.push({ x: p.x.round().to_int(), y: p.y.round().to_int(), })
+        let point = export_point(p)
+        if int_pts.is_empty() || int_pts[int_pts.length() - 1] != point {
+          int_pts.push(point)
+        }
+      }
+      if int_pts.length() < 3 {
+        continue
       }
       let first = int_pts[0]
       let last = int_pts[int_pts.length() - 1]
       if first != last {
         int_pts.push(first)
       }
-      elems.push(Boundary(Boundary::new(poly.layer, poly.datatype, int_pts)))
+      if int_pts.length() >= 4 && !signed_area_2x(int_pts).is_zero() {
+        elems.push(Boundary(Boundary::new(poly.layer, poly.datatype, int_pts)))
+      }
     }
   }
   for t in flat.texts {
@@ -1080,10 +1393,7 @@ pub fn clip_flattened_to_library(
           Text::new(
             t.layer,
             t.texttype,
-            {
-              x: t.position.x.round().to_int(),
-              y: t.position.y.round().to_int(),
-            },
+            export_point(t.position),
             t.text,
             mag=if t.mag != 1.0 { Some(t.mag) } else { None },
             angle=if t.angle != 0.0 { Some(t.angle) } else { None },

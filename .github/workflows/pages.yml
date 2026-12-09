@@ -5,26 +5,44 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  static-site:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stage the offline viewer
+        run: |
+          mkdir -p _site/engine
+          cp web/index.html web/app.js web/styles.css _site/
+          cp web/engine/gdsii_bridge.wasm web/engine/gdsii_bridge.js _site/engine/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
   deploy:
+    needs: static-site
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: web
+      # The repository's Pages source must be set to GitHub Actions.
       - id: deployment
         uses: actions/deploy-pages@v4
+      - name: Verify the public viewer and both engines
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          for asset in index.html app.js styles.css engine/gdsii_bridge.wasm engine/gdsii_bridge.js; do
+            curl --fail --silent --show-error --location --retry 8 --retry-all-errors \
+              --retry-delay 3 --max-time 20 --output /dev/null "${PAGE_URL%/}/$asset"
+          done

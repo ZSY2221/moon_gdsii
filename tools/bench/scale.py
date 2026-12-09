@@ -1,4 +1,4 @@
-"""Compare the same hierarchical fixture with the release baseline."""
+"""Compare identical hierarchical or chunked-stream fixtures against a release."""
 import argparse
 import hashlib
 import io
@@ -28,31 +28,52 @@ def collect(root, args):
     return {target: json.loads(moon(root, target, *args)) for target in TARGETS}
 
 
-def gdstk_timings(data):
+def gdstk_timings(data, stream, expected_shapes):
     import gdstk
     with tempfile.TemporaryDirectory() as temporary:
-        file = Path(temporary) / "ring_array.gds"
+        file = Path(temporary) / "fixture.gds"
         file.write_bytes(data)
         parsed = gdstk.read_gds(file)
-        top = next(cell for cell in parsed.cells if cell.name == "ARRAY")
-        return {
+        top, = parsed.top_level()
+        if stream:
+            if len(top.polygons) != expected_shapes:
+                raise RuntimeError("gdstk and MoonBit disagree on stream polygon count")
+        else:
+            reference = top.copy("F").flatten(apply_repetitions=True)
+            if len(reference.polygons) + len(reference.paths) != expected_shapes:
+                raise RuntimeError("gdstk and MoonBit disagree on flattened geometry count")
+        timings = {
             "version": gdstk.__version__,
             "parse": median_us(lambda: gdstk.read_gds(file)),
-            "flatten": median_us(lambda: top.copy("F").flatten(apply_repetitions=True)),
         }
+        if not stream:
+            timings["flatten"] = median_us(lambda: top.copy("F").flatten(apply_repetitions=True))
+        return timings
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", default="2ad48ea", help="commit to compare against")
-    parser.add_argument("--large", action="store_true", help="12x12 instead of 8x8")
+    parser.add_argument("--baseline", default="c03cce6", help="commit to compare against")
+    fixture = parser.add_mutually_exclusive_group()
+    fixture.add_argument("--large", dest="mode", action="store_const", const="large",
+                         help="12x12 instead of 8x8")
+    fixture.add_argument("--stress", dest="mode", action="store_const", const="stress",
+                         help="22x22 hierarchical array")
+    fixture.add_argument("--stream", dest="mode", action="store_const", const="stream",
+                         help="65,536 explicit boundary elements")
+    parser.set_defaults(mode="standard")
     parser.add_argument("--skip-gdstk", action="store_true")
     config = parser.parse_args()
-    args = ["--large"] if config.large else []
+    args = [] if config.mode == "standard" else [f"--{config.mode}"]
+    stream = config.mode == "stream"
     with tempfile.TemporaryDirectory(prefix="gdsii-before-") as temporary:
         base = Path(temporary)
         archive = subprocess.check_output(
-            ["git", "archive", config.baseline], cwd=ROOT, timeout=30
+            [
+                "git", "-c", "core.autocrlf=false", "archive", config.baseline,
+            ],
+            cwd=ROOT,
+            timeout=30,
         )
         # Archives are authored by this repository and contain only Git-tracked files.
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as entries:
@@ -63,7 +84,9 @@ def main():
         if data != bytes.fromhex(moon(base, "native", *args, "--fixture")):
             raise RuntimeError("Base and candidate fixtures are not identical")
         before, after = collect(base, args), collect(ROOT, args)
-    counts = ("polygons", "bytes", "violations", "nets", "gates")
+    counts = ("boundaries", "bytes", "records") if stream else (
+        "polygons", "bytes", "violations", "nets", "gates",
+    )
     reference = {field: before["native"][field] for field in counts}
     median = {}
     for target in TARGETS:
@@ -78,10 +101,13 @@ def main():
                 "before_us": old["median"], "after_us": new["median"],
                 "speedup": old["median"] / new["median"],
             }
-    output = {"baseline": config.baseline, "counts": reference, "median": median,
-              "fixture_sha256": hashlib.sha256(data).hexdigest()}
+    output = {
+        "baseline": config.baseline, "mode": config.mode, "counts": reference,
+        "median": median, "fixture_sha256": hashlib.sha256(data).hexdigest(),
+    }
     if not config.skip_gdstk:
-        output["gdstk_us"] = gdstk_timings(data)
+        shape_count = reference["boundaries" if stream else "polygons"]
+        output["gdstk_us"] = gdstk_timings(data, stream, shape_count)
     print(json.dumps(output, indent=2))
 
 

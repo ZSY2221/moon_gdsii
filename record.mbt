@@ -461,87 +461,125 @@ pub fn encode_record(
 }
 
 ///|
-/// Bounded-memory chunked GDSII record scanner.
-/// Copies fed chunks into a pending buffer and compacts consumed bytes on later
-/// feeds. Drain records between feeds and limit chunk size to bound memory.
+/// Chunked GDSII scanner. Retains immutable views of fed chunks until drained.
+/// Records within one chunk borrow its bytes. Only split records are copied.
 pub struct StreamScanner {
-  priv mut pending : Array[Byte]
+  priv chunks : @deque.Deque[BytesView]
   priv mut pos : Int32
+  priv mut remaining : Int64
   priv mut total_bytes_consumed : Int32
   priv mut seen_endlib : Bool
 }
 
 ///|
-/// Creates an empty `StreamScanner`.
+/// Creates an empty scanner.
 pub fn StreamScanner::new() -> StreamScanner {
-  { pending: [], pos: 0, total_bytes_consumed: 0, seen_endlib: false, }
+  {
+    chunks: @deque.Deque([]),
+    pos: 0,
+    remaining: 0L,
+    total_bytes_consumed: 0,
+    seen_endlib: false,
+  }
 }
 
 ///|
-/// Feeds an arbitrary chunk of bytes into the scanner.
+/// Queues a chunk without copying. Drain between feeds to bound retained bytes.
 pub fn StreamScanner::feed(self : StreamScanner, chunk : BytesView) -> Unit {
-  if chunk.is_empty() {
-    return
-  }
-  if self.pos > 0 {
-    let rem = self.pending.length() - self.pos
-    if rem == 0 {
-      self.pending = []
-      self.pos = 0
-    } else if self.pos >= 4096 || self.pos * 2 >= self.pending.length() {
-      let compacted : Array[Byte] = Array(capacity=rem + chunk.length())
-      for i = self.pos; i < self.pending.length(); i = i + 1 {
-        compacted.push(self.pending[i])
-      }
-      self.pending = compacted
-      self.pos = 0
-    }
-  }
-  for b in chunk {
-    self.pending.push(b)
+  if !chunk.is_empty() {
+    self.chunks.push_back(chunk)
+    self.remaining = self.remaining + chunk.length().to_int64()
   }
 }
 
 ///|
-/// Returns the next complete `Record` if enough bytes have been buffered,
-/// or `None` when more bytes are needed. Trailing `0x0000` tape padding words
-/// after `ENDLIB` are ignored.
+/// Requires at least two buffered bytes. Empty chunks are never retained.
+fn StreamScanner::peek_length(self : StreamScanner, head : BytesView) -> Int32 {
+  let lo = if self.pos + 1 < head.length() {
+    head[self.pos + 1]
+  } else {
+    self.chunks[1][0]
+  }
+  (head[self.pos].to_int() << 8) | lo.to_int()
+}
+
+///|
+fn StreamScanner::copy_prefix(self : StreamScanner, length : Int32) -> Bytes {
+  let buf = @buffer.Buffer(capacity=length)
+  let mut need = length
+  for i = 0; need > 0; i = i + 1 {
+    let view = self.chunks[i]
+    let start = if i == 0 { self.pos } else { 0 }
+    let take = if view.length() - start < need {
+      view.length() - start
+    } else {
+      need
+    }
+    buf.write_bytesview(view[start:start + take])
+    need = need - take
+  }
+  buf.to_bytes()
+}
+
+///|
+fn StreamScanner::consume(
+  self : StreamScanner,
+  length : Int32,
+) -> Unit raise GdsError {
+  if length > 0x7fffffff - self.total_bytes_consumed {
+    raise GdsError::InvalidPayloadLength(
+      "GDSII stream exceeds the signed 32-bit byte offset range",
+    )
+  }
+  self.total_bytes_consumed = self.total_bytes_consumed + length
+  self.remaining = self.remaining - length.to_int64()
+  let mut need = length
+  while need > 0 {
+    let left = self.chunks[0].length() - self.pos
+    if need < left {
+      self.pos = self.pos + need
+      break
+    }
+    need = need - left
+    // Deque leaves popped slots populated until overwritten.
+    self.chunks[0] = b""[:]
+    let _ = self.chunks.pop_front()
+    self.pos = 0
+  }
+}
+
+///|
+/// Returns a complete record when enough bytes are buffered. Trailing zero
+/// padding words following ENDLIB are ignored.
 pub fn StreamScanner::next_record(
   self : StreamScanner,
 ) -> Record? raise GdsError {
-  while true {
-    let avail = self.pending.length() - self.pos
-    if avail < 2 {
-      return None
-    }
-    let rec_len = (self.pending[self.pos].to_int() << 8) |
-      self.pending[self.pos + 1].to_int()
+  while self.remaining >= 2L {
+    let head = self.chunks[0]
+    let rec_len = self.peek_length(head)
     if rec_len == 0 && self.seen_endlib {
-      // Standard Calma GDSII tape block padding with zero words after ENDLIB
-      self.pos = self.pos + 2
-      self.total_bytes_consumed = self.total_bytes_consumed + 2
+      self.consume(2)
       continue
     }
-    if avail < 4 {
+    if self.remaining < 4L {
       return None
     }
     if rec_len < 4 || rec_len % 2 != 0 {
       raise GdsError::InvalidRecordLength(rec_len)
     }
-    if avail < rec_len {
+    if self.remaining < rec_len.to_int64() {
       return None
     }
-    let rec_type = RecordType::from_code(self.pending[self.pos + 2].to_int())
-    let data_type = DataType::from_code(self.pending[self.pos + 3].to_int())
-    let body_arr : Array[Byte] = Array(capacity=rec_len - 4)
-    for i = 0; i < rec_len - 4; i = i + 1 {
-      body_arr.push(self.pending[self.pos + 4 + i])
+    let record = if rec_len <= head.length() - self.pos {
+      head[self.pos:self.pos + rec_len]
+    } else {
+      self.copy_prefix(rec_len)[:]
     }
-    let body = Bytes::from_array(body_arr)
-    let payload = decode_payload(data_type, body[:])
+    let rec_type = RecordType::from_code(record[2].to_int())
+    let data_type = DataType::from_code(record[3].to_int())
+    let payload = decode_payload(data_type, record[4:])
     let offset = self.total_bytes_consumed
-    self.pos = self.pos + rec_len
-    self.total_bytes_consumed = self.total_bytes_consumed + rec_len
+    self.consume(rec_len)
     if rec_type == EndLib {
       self.seen_endlib = true
     }
@@ -557,16 +595,25 @@ pub fn StreamScanner::next_record(
 }
 
 ///|
-/// Verifies at end-of-stream that no trailing truncated record header or body remains.
+/// Verifies that no trailing truncated record header or body remains.
 pub fn StreamScanner::finish(self : StreamScanner) -> Unit raise GdsError {
-  let avail = self.pending.length() - self.pos
-  if avail == 0 {
+  if self.remaining == 0L {
     return
   }
+  if self.remaining > (0x7fffffff - self.total_bytes_consumed).to_int64() {
+    raise GdsError::InvalidPayloadLength(
+      "GDSII stream exceeds the signed 32-bit byte offset range",
+    )
+  }
+  let avail = self.remaining.to_int()
   if self.seen_endlib {
-    for i = self.pos; i < self.pending.length(); i = i + 1 {
-      if self.pending[i] != b'\x00' {
-        raise GdsError::TruncatedPayload(avail, avail)
+    for i = 0; i < self.chunks.length(); i = i + 1 {
+      let view = self.chunks[i]
+      let start = if i == 0 { self.pos } else { 0 }
+      for byte in view[start:] {
+        if byte != b'\x00' {
+          raise GdsError::TruncatedPayload(avail, avail)
+        }
       }
     }
     return
@@ -574,8 +621,7 @@ pub fn StreamScanner::finish(self : StreamScanner) -> Unit raise GdsError {
   if avail < 4 {
     raise GdsError::TruncatedHeader(avail)
   }
-  let rec_len = (self.pending[self.pos].to_int() << 8) |
-    self.pending[self.pos + 1].to_int()
+  let rec_len = self.peek_length(self.chunks[0])
   if rec_len < 4 || rec_len % 2 != 0 {
     raise GdsError::InvalidRecordLength(rec_len)
   }

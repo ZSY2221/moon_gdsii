@@ -19,6 +19,20 @@ fn array_fixture(side : Int32) -> @gdsii.GdsLibrary {
 }
 
 ///|
+fn stream_fixture() -> @gdsii.GdsLibrary {
+  let elements = Array::makei(65_536, fn(i) {
+    let x = i % 256 * 500
+    let y = i / 256 * 500
+    @gdsii.GdsElement::Boundary(
+      @gdsii.Boundary::rect(i % 9 + 1, 0, x, y, x + 240, y + 240),
+    )
+  })
+  @gdsii.GdsLibrary::new("BENCH_STREAM", cells=[
+    @gdsii.GdsCell::new("STREAM", elements~),
+  ])
+}
+
+///|
 fn hex(bytes : Bytes) -> String {
   let chars = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
@@ -33,12 +47,58 @@ fn hex(bytes : Bytes) -> String {
 }
 
 ///|
+fn run_stream(emit_fixture : Bool) -> Unit raise @gdsii.GdsError {
+  let bytes = @gdsii.encode_library(stream_fixture())
+  if emit_fixture {
+    println(hex(bytes))
+    return
+  }
+  let chunks : Array[Bytes] = []
+  let mut start = 0
+  while start < bytes.length() {
+    let end = if start + 65_536 < bytes.length() {
+      start + 65_536
+    } else {
+      bytes.length()
+    }
+    chunks.push(bytes[start:end].to_owned())
+    start = end
+  }
+  let stats = @gdsii.scan_stream_stats(chunks)
+  let parsed = @gdsii.decode_chunks(chunks)
+  guard parsed.cells[0].elements.length() == stats.boundary_count else {
+    abort("stream decode and scan counts disagree")
+  }
+  let b = @bench.Bench()
+  b.bench(name="decode_chunks", count=7, () => {
+    b.keep(try! @gdsii.decode_chunks(chunks))
+  })
+  b.bench(name="scan_chunks", count=7, () => {
+    b.keep(try! @gdsii.scan_stream_stats(chunks))
+  })
+  println(
+    "{\"boundaries\":\{stats.boundary_count},\"bytes\":\{bytes.length()},\"records\":\{stats.record_count},\"timings\":\{b.dump_summaries()}}",
+  )
+}
+
+///|
 fn run() -> Unit raise @gdsii.GdsError {
   let args = @env.args()
-  let side = if args.contains("--large") { 12 } else { 8 }
+  let emit_fixture = args.contains("--fixture")
+  if args.contains("--stream") {
+    run_stream(emit_fixture)
+    return
+  }
+  let side = if args.contains("--stress") {
+    22
+  } else if args.contains("--large") {
+    12
+  } else {
+    8
+  }
   let lib = array_fixture(side)
   let bytes = @gdsii.encode_library(lib)
-  if args.contains("--fixture") {
+  if emit_fixture {
     println(hex(bytes))
     return
   }

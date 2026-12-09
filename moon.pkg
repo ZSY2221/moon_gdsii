@@ -2,5 +2,6 @@ import {
   "moonbitlang/core/bigint",
   "moonbitlang/core/buffer",
   "moonbitlang/core/debug",
+  "moonbitlang/core/deque",
   "moonbitlang/core/math",
 }

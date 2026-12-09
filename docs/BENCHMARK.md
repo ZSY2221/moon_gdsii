@@ -1,4 +1,4 @@
-# GDSII 0.2.0 performance
+# GDSII performance
 
 Measured on December 9, 2026 on a Ryzen 9 8945HX with 32 logical CPUs and Ubuntu 22.04.5 LTS under WSL2. Toolchain builds used `moon 0.1.20261207` (454d7df), `moonc v1.0.0-rc2+ca74ebe6d`, GCC 11.4.0 for Native, `moonrun 0.1.20261207` for Wasm-GC, and Linux Node.js 24.23.0 for JS. The reference used `gdstk` 1.0.2 with Python 3.12.12.
 
@@ -37,6 +37,35 @@ Cells below show **baseline → 0.2.0** median microseconds per operation. `gdst
 
 The index reduces candidate comparisons in sparse layouts. Dense overlap can still yield a quadratic number of candidate pairs. The tables also record parse and flatten changes, including a higher Native flatten median on the larger fixture. Timings depend on fixture geometry, runtime, filesystem, and compilation target. Viewer rendering and startup are outside the measured operations.
 
+## 0.2.1 large hierarchical array
+
+A 22×22 AREF of the oscillator expands nested SREFs into 57,112 polygons. The 2,448-byte stream yields 0 DRC violations, 3,388 nets and 4,840 MOS channels on each backend. Stream SHA-256 is `44f1e83410315533df510f66b1b7725d6ad000defafb150947e00b6b3f59ffd8`.
+
+Cells show `c03cce6` → 0.2.1 round-one medians. Both trees compile the same driver in release mode and run seven calibrated benchmark batches per operation. DRC, net and MOS timings include flattening. The retained change is in record scanning. Flatten, DRC and extraction use the same implementations as the baseline, so the observed shifts on those paths describe run-to-run variation.
+
+| Backend | Parse (µs) | Flatten (ms) | DRC (ms) | Nets (ms) | MOS (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 43.79 → 31.11 | 20.50 → 26.44 | 427.08 → 476.54 | 208.11 → 213.47 | 55.79 → 58.54 |
+| Wasm-GC | 30.74 → 28.96 | 19.28 → 26.26 | 398.03 → 433.22 | 216.03 → 215.52 | 52.65 → 59.22 |
+| JS | 117.44 → 42.56 | 47.40 → 41.13 | 992.97 → 710.91 | 437.20 → 365.18 | 164.39 → 107.31 |
+| gdstk | 16.31 | 9.96 | — | — | — |
+
+The `gdstk` flatten reference expands 48,400 polygons and 8,712 retained PATH objects. MoonBit converts those paths to polygons. The reference parse includes warm-file access and the Python call.
+
+## 0.2.1 chunked-stream benchmark
+
+The generated layout serializes 65,536 rectangles as 327,688 GDSII records in 4,194,420 bytes. The harness uses identical input on both releases and splits it into chunks of at most 64 KiB before timing. Decode builds the library AST. The statistics scan counts records, elements and layers. The timed paths exclude serialization, chunk allocation and disk I/O. The scanner borrows contiguous record bytes from immutable chunks and copies across chunk boundaries.
+
+Stream SHA-256 is `729b02e35d79cb3d9140111fd85b16fd1378f253f89011fb97cccf217acaf842`. Timings are medians of seven calibrated batches in release mode. `c03cce6` is the 0.2.0 baseline.
+
+| Backend | Decode, baseline → 0.2.1 (ms) | Scan, baseline → 0.2.1 (ms) | Decode throughput (MiB/s) | Scan throughput (MiB/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 60.85 → 48.53 | 29.46 → 18.03 | 65.7 → 82.4 | 135.8 → 221.9 |
+| Wasm-GC | 76.50 → 52.96 | 36.22 → 20.28 | 52.3 → 75.5 | 110.4 → 197.2 |
+| JS | 137.91 → 76.28 | 86.44 → 35.87 | 29.0 → 52.4 | 46.3 → 111.5 |
+
+The `gdstk` warm-file parse median for the same bytes was 13.93 ms, including file access and Python call overhead.
+
 ## Fixed ring-oscillator baseline
 
 The 2,346-byte two-cell fixture flattens to 118 MoonBit polygons. The same fixture flattens to 100 polygons and 18 paths in `gdstk`. Its SHA-256 is `f08c329e383af17dd90f92515aa9dffc291f81923b5c20b92d9f478f4b082500`. MoonBit timings use medians from 25 calibrated batches. Parsing starts from memory, flattening starts from a decoded library, and Boolean OR uses Metal1 and Metal2. The DRC and Metal1 4×4 CMP measurements include hierarchy expansion. The `gdstk` enclosure reference expands Via1 by 30 DBU and differences against Metal1 and Metal2 on pre-flattened polygons. Its CMP reference unions Metal1 and clips 16 windows. The `gdstk` Boolean, enclosure, and CMP references use the flattened polygon objects, with retained PATH objects outside those timings.
@@ -57,6 +86,8 @@ python3 -m venv tools/oracle/venv
 tools/oracle/venv/bin/python -m pip install -r tools/oracle/requirements.txt
 tools/oracle/venv/bin/python tools/bench/scale.py --baseline 2ad48ea
 tools/oracle/venv/bin/python tools/bench/scale.py --baseline 2ad48ea --large
+tools/oracle/venv/bin/python tools/bench/scale.py --baseline c03cce6 --stress
+tools/oracle/venv/bin/python tools/bench/scale.py --baseline c03cce6 --stream
 tools/oracle/venv/bin/python tools/bench/run.py
 ```
 

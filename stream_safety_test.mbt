@@ -165,3 +165,25 @@ test "streamed deep cyclic references stop in both strict and cycle-skipping mod
   )
   assert_true(skipped.polygons.is_empty())
 }
+
+///|
+test "queued scanner reads split records from sliced chunks with absolute offsets" {
+  let scanner = @gdsii.StreamScanner::new()
+  let stream = b"\xff\x00\x06\x00\x02\x02\x58\x00\x04\x04\x00\x00\x00\xff"
+  scanner.feed(stream[1:2])
+  assert_eq(scanner.next_record(), None)
+  scanner.feed(stream[2:5])
+  assert_eq(scanner.next_record(), None)
+  scanner.feed(stream[5:9])
+  scanner.feed(stream[9:13])
+  let header = scanner.next_record().unwrap()
+  assert_eq(header.record_type, @gdsii.Header)
+  assert_eq(header.payload, @gdsii.Int2s([600]))
+  assert_eq(header.byte_offset, 0)
+  assert_eq(header.raw_length, 6)
+  let ending = scanner.next_record().unwrap()
+  assert_eq(ending.record_type, @gdsii.EndLib)
+  assert_eq(ending.byte_offset, 6)
+  assert_eq(scanner.next_record(), None)
+  scanner.finish()
+}

@@ -195,4 +195,4 @@ Release engines are built on Linux. Run `node tools/build_web.mjs --refresh` on 
 
 ## License
 
-Apache-2.0
+The core library is licensed under Apache-2.0. The distributed engines include MoonBit core and Go strconv code and tables under their respective licenses. [Third-party notices](https://github.com/ZSY2221/moon_gdsii/blob/main/THIRD_PARTY_NOTICES.md)

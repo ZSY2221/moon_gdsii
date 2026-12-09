@@ -20,7 +20,7 @@ jobs:
         run: |
           mkdir -p _site/engine
           cp web/index.html web/app.js web/styles.css _site/
-          cp web/engine/gdsii_bridge.wasm web/engine/gdsii_bridge.js _site/engine/
+          cp web/engine/gdsii_bridge.wasm web/engine/gdsii_bridge.js web/engine/THIRD_PARTY_NOTICES.txt _site/engine/
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
@@ -42,7 +42,7 @@ jobs:
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |
-          for asset in index.html app.js styles.css engine/gdsii_bridge.wasm engine/gdsii_bridge.js; do
+          for asset in index.html app.js styles.css engine/gdsii_bridge.wasm engine/gdsii_bridge.js engine/THIRD_PARTY_NOTICES.txt; do
             curl --fail --silent --show-error --location --retry 8 --retry-all-errors \
               --retry-delay 3 --max-time 20 --output /dev/null "${PAGE_URL%/}/$asset"
           done

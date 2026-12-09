@@ -35,7 +35,7 @@ def main():
         check(package.testzip() is None and len(files) == len(set(files)), "Invalid ZIP or duplicate members")
         check(all(PurePosixPath(name).name == name and "\\" not in name and name not in (".", "..")
                   for name in files), "Package contains a non-root or unsafe member")
-        allowed = {"LICENSE", "README.md", "README.zh-CN.md", "moon.mod", "moon.pkg", "pkg.generated.mbti"}
+        allowed = {"LICENSE", "README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md", "moon.mod", "moon.pkg", "pkg.generated.mbti"}
         check(allowed.issubset(files), "Package is missing release metadata or README")
         check(all(name in allowed or name.endswith(".mbt") for name in files), "Unexpected package member")
         package.extractall(temp)

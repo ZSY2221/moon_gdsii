@@ -195,4 +195,4 @@ python -m http.server 4173 --directory _build/web-preview
 
 ## 许可证
 
-Apache-2.0
+核心库采用 Apache-2.0。分发的引擎包含 MoonBit core 与 Go strconv 代码及数值表，各部分适用各自的许可。 [第三方许可声明](https://github.com/ZSY2221/moon_gdsii/blob/main/THIRD_PARTY_NOTICES.md)

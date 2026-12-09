@@ -26,21 +26,25 @@ fn decode_input(
 }
 
 ///|
+#export_name("reset_in")
 pub fn reset_in() -> Unit {
   in_bytes.clear()
 }
 
 ///|
+#export_name("push_in")
 pub fn push_in(b : Int32) -> Unit {
   in_bytes.push((b & 0xFF).to_byte())
 }
 
 ///|
+#export_name("out_len")
 pub fn out_len() -> Int32 {
   out_bytes.length()
 }
 
 ///|
+#export_name("out_byte")
 pub fn out_byte(i : Int32) -> Int32 {
   if i >= 0 && i < out_bytes.length() {
     out_bytes[i].to_int()
@@ -1340,6 +1344,7 @@ fn err_json(msg : String) -> Int32 {
 /// - Command 14 opens a retained layout session and returns the library summary.
 /// - Command 15 clears that session. Add 100 to analysis and export command IDs
 ///   to reuse it. Existing commands continue to take explicit bytes.
+#export_name("run_cmd")
 pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
   let raw = Bytes::from_array(in_bytes)
   let use_retained = cmd >= 100

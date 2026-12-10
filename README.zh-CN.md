@@ -1,8 +1,8 @@
-# `moon_gdsii` (`ZSY2221/gdsii`) 0.2.0
+# `moon_gdsii` (`ZSY2221/gdsii`) 0.2.1
 
 纯 MoonBit GDSII 版图库，提供流式编解码、层次展平、多边形布尔与 Sizing、连通性与 MOS 提取、DRC/CMP 和 SPICE 子电路导出。核心只使用 MoonBit 标准库，同一份源码可编译到 Native、Wasm-GC 和 JS。
 
-[English README](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/README.md) · [性能基准](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/BENCHMARK.md) · [gdstk 对拍](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/ORACLE_REPORT.md) · [生态查重](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/DEDUP_AUDIT.md) · [在线查看器](https://zsy2221.github.io/moon_gdsii/)
+[English README](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/README.md) · [性能基准](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/BENCHMARK.md) · [gdstk 对拍](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/ORACLE_REPORT.md) · [生态查重](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/DEDUP_AUDIT.md) · [在线查看器](https://zsy2221.github.io/moon_gdsii/)
 
 ## 核心架构
 
@@ -17,8 +17,8 @@
 | `boolean.mbt` | 纯整数 DBU 正交多边形布尔引擎（`boolean_op`、`boolean_or`、`boolean_and`、`boolean_sub`、`boolean_xor`、`union_layer`、`union_layer_f`、`boolean_and_f`、`boolean_sub_f`），基于垂直扫描条带分解、最左转环追踪与 GDSII 锁孔桥接 |
 | `region.mbt` | 任意直边轮廓的布尔与正负 Sizing，保留独立孔洞，支持 45° 走线 |
 | `spatial.mbt` | 打包二维 R-tree，为扫描线、边距、包围和连通性检索候选 |
-| `drc.mbt` | 先合并可吸附到整数 DBU 的正交多边形，再用空间索引筛选 DRC 候选（`check_drc`、`default_cmos_drc_rules`）：锁孔不变扫描线 `MinWidth`、分离与边间距 `MinSpacing` 及 `Enclosure` 包围检查 |
-| `connectivity.mbt` | 物理电气网络提取与 MOS 沟道识别引擎（`extract_nets`、`extract_mos_gates`、`default_cmos_connect_rules`）：`Active \ Poly` 源漏隔离、R-tree 筛选候选 + 并查集、`TEXT` 端口绑定与 `Active ∩ Poly` 晶体管宽长比提取 |
+| `drc.mbt` | 先合并可吸附到整数 DBU 的正交多边形，再用空间索引筛选 DRC 候选（`check_drc`、`default_cmos_drc_rules`）：锁孔不变扫描线 `MinWidth`、分离与边间距 `MinSpacing` 及支持指定方向的 `Enclosure` 包围与延伸检查 |
+| `connectivity.mbt` | 物理电气网络提取与 MOS 沟道识别引擎（`extract_nets`、`extract_mos_gates`、`default_cmos_connect_rules`）：`Active \ Poly` 源漏隔离、R-tree 筛选候选 + 并查集、`TEXT` 端口绑定、`Active ∩ Poly` 晶体管宽长比提取和孤立网络筛查 |
 | `spice.mbt` | CMOS 网表组装、端口和模型映射、四端 SPICE 子电路输出 |
 | `audit.mbt` | 流片完整性与基础几何合规审计器（`audit_bytes`、`audit_library`，规则 `GDS-E001..E006`、`GDS-E101..E107`、`GDS-W001`、`GDS-W101..W106`），报告畸形或截断输入 |
 | `samples.mbt` | 内置演示算例（`sample_ring_oscillator`、`sample_sram_4x4`、`sample_cmos_nand2` 全部 0 审计/0 DRC，以及包含流片错误与 6 项 DRC 违规的 `sample_audit_defects`） |
@@ -27,12 +27,12 @@
 
 ## 快速上手
 
-在 0.2.0 发布到 Mooncakes 后，可在独立项目中按以下命令安装。验证当前候选版可直接运行本仓库的 CLI 和测试。
+在 0.2.1 发布到 Mooncakes 后，可在独立项目中按以下命令安装。验证当前候选版可直接运行本仓库的 CLI 和测试。
 
 ```sh
 moon new --user example gds-hello
 cd gds-hello
-moon add ZSY2221/gdsii@0.2.0
+moon add ZSY2221/gdsii@0.2.1
 ```
 
 将 `cmd/main/moon.pkg` 替换为以下内容。
@@ -100,6 +100,16 @@ moon -C examples/gds_cli run --target wasm-gc . -- --json "$PWD/layout.gds"
 
 JSON 输出包含所有顶层单元的图层并集面积、包围盒、CMP、网表、MOS、DRC，以及整个库的层次和审计诊断。输入读取或解码失败时返回 1，参数错误返回 2。处理成功时返回 0，具体违规数和未完成的分析在报告中查看。
 
+### 检查方向延伸与孤立网络
+
+```sh
+moon -C examples/gds_cli run --target wasm-gc . -- --json --enclosure-axis x "$PWD/layout.gds"
+```
+
+JSON 模式下可用 `x`、`y` 或 `both` 指定内置包围规则的检查方向。默认 `both` 要求两个方向都满足包围余量。指定单一方向时，沿该方向检查延伸余量，垂直方向仍要求完整覆盖被包围图形。库调用方可用 `DrcRule::with_enclosure_axis` 为每条规则指定方向。
+
+每个单元的 `netlist.isolated_net_ids` 列出单层、无绑定标签且无通孔的连通分量 ID，供后续复核。候选项可能包含有意不加标签的图形，或需要父单元接通的端点。库接口为 `NetlistReport::isolated_nets`。
+
 ### 导出 SPICE 子电路
 
 在仓库根目录运行。`--cell` 选择子电路的来源单元，省略时要求文件只有一个顶层单元。
@@ -127,39 +137,36 @@ API `to_spice_subckt` 支持指定端口顺序、衬底偏置的网络标签和�
 ## 支持范围
 
 - 支持常用 GDSII v6.0 元素及选定元数据。超过单条记录容量的多 `XY` 写出属于兼容扩展。`REAL8` 转换受有效位数和数值范围约束，`REAL4` 只读。
-- 扫描器额外内存随供入的最大分块变化。统计扫描另存不同图层键，完整解码保留 AST。
+- 扫描器保留不可变输入块的视图，直接读取位于同一块中的记录，跨块记录则复制后再读取。字节偏移受 32 位有符号整数范围限制。统计扫描另存不同图层键，完整解码保留 AST。
 - 展平上限为 8192 层、100,000 个实例、1,000,000 次元素访问和 2,000,000 个顶点。CMP 最多 4096 个瓦片。几何工作量超限返回有说明的错误。`clip_flattened_to_library` 会拒绝超出 GDSII 坐标范围的导出。
 - CMP 对可吸附到整数 DBU 的正交几何使用整数并集，其余简单轮廓使用浮点扫描积分。DRC 使用示例 CMOS 规则，并列出近似规则。MOS 对同向旋转矩形提供沟道估算，并报告未检查的候选。非正交扩散区的网络结果可能不完整。
-- `region_boolean` 支持并、交、异或和差集。`region_offset` 和 `size_layer` 以 DBU 为单位扩展或回缩，并将输出顶点吸附到指定精度。小于精度的间隙、短边和孔洞可能合并或消失。
+- `region_boolean` 支持并、交、异或和差集。`region_offset` 和 `size_layer` 以 DBU 为单位扩展或回缩直边轮廓。区域运算将输入和输出顶点吸附到指定网格，当全局网格索引超出可精确表示的整数范围时采用局部网格原点。小于指定精度的间隙、短边和孔洞可能合并或消失。
 
-## 0.2.0 实测
+## 0.2.1 实测
 
-### 空间索引
+### 流式扫描与大版图
 
-下表是相同环振阵列从 `2ad48ea` 升级到 0.2.0 的加速倍数。R-tree 缩小扫描线、DRC 和连通性检查的候选范围。大量重叠的图形仍可能产生大量候选对。
+4 MiB 夹具包含 65,536 个矩形和 327,688 条记录。计时前将相同输入切分为不超过 64 KiB 的块。下表为 WSL 中 release 构建的耗时中位数，单位为毫秒，基线为 0.2.0 的 `c03cce6`。
 
-| 展平多边形数 | 后端 | DRC | 网络提取 | MOS 提取 |
-| ---: | --- | ---: | ---: | ---: |
-| 7,552 | Native | 2.71× | 1.47× | 2.10× |
-| 7,552 | Wasm-GC | 2.89× | 1.66× | 3.11× |
-| 7,552 | JS | 2.88× | 1.75× | 2.59× |
-| 16,992 | Native | 4.27× | 2.46× | 4.33× |
-| 16,992 | Wasm-GC | 4.47× | 2.42× | 4.17× |
-| 16,992 | JS | 3.55× | 2.36× | 2.45× |
+| 后端 | 分块解码（ms） | 统计扫描（ms） |
+| --- | ---: | ---: |
+| Native | 60.85 → 48.53 | 29.46 → 18.03 |
+| Wasm-GC | 76.50 → 52.96 | 36.22 → 20.28 |
+| JS | 137.91 → 76.28 | 86.44 → 35.87 |
 
-三端测试共享同一版图输入。完整的绝对耗时、`gdstk` 解析与展平对照及复现方法见性能报告。 [性能基准](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/BENCHMARK.md)
+性能报告还记录了 57,112 个展平多边形的解析、展平、DRC 和提取耗时，以及 `gdstk` 参考值和 `2ad48ea` 到 0.2.0 的历史 R-tree 对比。 [性能基准](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/BENCHMARK.md)
 
 ### 布尔、Sizing、PDK 与 SPICE 回归
 
-- `gdstk` 1.0.2 用 84 组布局比较 504 项布尔与正负 Sizing 操作，两种 Web 引擎均通过。最大绝对面积差为 `8.40342e-05 DBU²`，最大几何对称差面积为 `1.18067e-04 DBU²`。拓扑对拍在向内缩小 32 个精度步长后检查连通分量和孔洞。
-- 两份真实 SKY130 标准单元与一份工艺特征夹具通过双向往返。特征夹具覆盖嵌套 AREF/SREF、镜像与任意角度旋转、PATH 端帽 0/1/2/4、元素属性和接近 INT4 边界的坐标。 [对拍报告](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/ORACLE_REPORT.md) · [SKY130 样本来源](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/tools/oracle/fixtures/sky130/SOURCE.md)
+- 原有 504 项布尔与正负 Sizing 操作在 `1e-6 DBU` 网格上与 `gdstk` 1.0.2 对拍，最大绝对面积差从 `8.40342e-05` 降至 `3.09784e-05 DBU²`，最大几何对称差面积从 `1.18067e-04` 降至 `3.52127e-05 DBU²`。每种 Web 引擎通过 1,231 项几何操作和总计 1,284 项对拍检查。新增用例覆盖更细网格、极端轮廓、链式操作和靠近 INT4 边界的平移。
+- 两份真实 SKY130 标准单元与一份工艺特征夹具通过双向往返。特征夹具覆盖嵌套 AREF/SREF、镜像与任意角度旋转、PATH 端帽 0/1/2/4、元素属性和接近 INT4 边界的坐标。 [对拍报告](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/ORACLE_REPORT.md) · [SKY130 样本来源](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/tools/oracle/fixtures/sky130/SOURCE.md)
 - CLI 的三端测试共核验 112 个 MOS。覆盖 INV（2）、NAND2（4）、五级环振（10）和已布线的 4×4 六管 SRAM（96），逐项验证器件极性、W/L、网络拓扑和电源连接。
 
 ### 复现发布检查
 
 发布验证使用 WSL 中的 `moon 0.1.20261207`、`moonc v1.0.0-rc2` 与 Linux Node.js 24。外部对拍使用 Python 3.12 和独立虚拟环境。
 
-50 个畸形输入用例覆盖记录长度、截断、循环引用和非法实数编码。流式回归还遍历反相器夹具的所有截断前缀。
+核心测试由 0.2.0 的 212 项增至 223 项，三端全部通过。50 个畸形输入用例覆盖记录长度、截断、循环引用和非法实数编码。流式回归还遍历反相器夹具的所有截断前缀。
 
 ```sh
 python3 -m venv tools/oracle/venv
@@ -210,4 +217,4 @@ python -m http.server 4173 --directory _build/web-preview
 
 ## 许可证
 
-核心库采用 Apache-2.0。随仓分发的 JS 与 Wasm-GC 引擎包含适用 Apache-2.0 的 MoonBit core 和适用 BSD-3-Clause 的 Go `strconv` Eisel-Lemire 浮点解析与数值表。JS 文件头附有完整 Go BSD-3-Clause 声明，Web 部署同时分发纯文本许可副本。 [项目许可证](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/LICENSE) · [第三方许可声明](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/THIRD_PARTY_NOTICES.md) · [引擎随附声明](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/web/engine/THIRD_PARTY_NOTICES.txt)
+核心库采用 Apache-2.0。随仓分发的 JS 与 Wasm-GC 引擎包含适用 Apache-2.0 的 MoonBit core 和适用 BSD-3-Clause 的 Go `strconv` Eisel-Lemire 浮点解析与数值表。JS 文件头附有完整 Go BSD-3-Clause 声明，Web 部署同时分发纯文本许可副本。 [项目许可证](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/LICENSE) · [第三方许可声明](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/THIRD_PARTY_NOTICES.md) · [引擎随附声明](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/web/engine/THIRD_PARTY_NOTICES.txt)

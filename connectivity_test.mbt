@@ -197,3 +197,25 @@ test "co-oriented rectangles recognize MOS channels after 45 degree rotation" {
   assert_true(conn_approx(mos.gates[0].area_dbu2, 600.0))
   assert_true(@gdsii.extract_nets(lib, "TOP").incomplete_diffusion)
 }
+
+///|
+test "isolation candidates exclude labelled conductors and components with vias" {
+  let elements : Array[@gdsii.GdsElement] = [
+    Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 100, 100)),
+    Boundary(@gdsii.Boundary::rect(7, 0, 90, 0, 180, 100)),
+    Boundary(@gdsii.Boundary::rect(7, 0, 300, 0, 400, 100)),
+    Text(@gdsii.Text::new(7, 0, @gdsii.Point::new(350, 50), "PORT")),
+    Boundary(@gdsii.Boundary::rect(7, 0, 600, 0, 700, 100)),
+    Boundary(@gdsii.Boundary::rect(8, 0, 630, 30, 670, 70)),
+    Boundary(@gdsii.Boundary::rect(9, 0, 600, 0, 700, 100)),
+  ]
+  let lib = @gdsii.GdsLibrary::new("NETS", cells=[
+    @gdsii.GdsCell::new("TOP", elements~),
+  ])
+  let rep = @gdsii.extract_nets(lib, "TOP")
+  assert_eq(rep.net_count, 3)
+  let isolated = rep.isolated_nets()
+  assert_eq(isolated.length(), 1)
+  assert_eq(isolated[0].layers, [(7, 0)])
+  assert_eq(isolated[0].poly_indices, [0, 1])
+}

@@ -69,6 +69,18 @@ pub struct NetlistReport {
 }
 
 ///|
+/// Finds connectivity components on one layer with no bound labels or vias.
+/// These components are candidates for isolation review. They can include
+/// intentionally unlabelled shapes or terminals left for a parent cell.
+pub fn NetlistReport::isolated_nets(
+  self : NetlistReport,
+) -> Array[ExtractedNet] {
+  self.nets.filter(fn(net) {
+    net.layers.length() == 1 && net.labels.is_empty() && net.via_count == 0
+  })
+}
+
+///|
 /// Derived MOS transistor channel (`Active ∩ Poly`) with W/L geometry metrics.
 #derive(Debug, Eq)
 pub struct MosGate {

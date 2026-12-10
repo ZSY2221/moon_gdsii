@@ -8,6 +8,16 @@ pub(all) enum DrcRuleKind {
 }
 
 ///|
+/// Axes on which an enclosure rule requires margin. An extension still
+/// requires coverage of the enclosed geometry on the perpendicular axis.
+#derive(Debug, Eq)
+pub(all) enum EnclosureAxis {
+  BothAxes
+  AlongX
+  AlongY
+}
+
+///|
 /// One design-rule specification in integer database units (DBU).
 #derive(Debug, Eq)
 pub struct DrcRule {
@@ -17,6 +27,7 @@ pub struct DrcRule {
   datatype : Int32
   enclosing_layer : Int32
   enclosing_datatype : Int32
+  enclosure_axis : EnclosureAxis
   threshold_dbu : Int32
   message : String
 }
@@ -40,8 +51,23 @@ pub fn DrcRule::new(
     datatype,
     enclosing_layer,
     enclosing_datatype,
+    enclosure_axis: BothAxes,
     threshold_dbu,
     message,
+  }
+}
+
+///|
+/// Restricts an enclosure rule to the selected axis for line-end extension.
+/// Width and spacing rules are returned unchanged.
+pub fn DrcRule::with_enclosure_axis(
+  self : DrcRule,
+  axis : EnclosureAxis,
+) -> DrcRule {
+  if self.kind is Enclosure {
+    { ..self, enclosure_axis: axis, }
+  } else {
+    self
   }
 }
 
@@ -542,14 +568,17 @@ fn rect_enclosed_by_polygon(
   via : BBox,
   outer : Array[PointF],
   margin : Double,
+  axis : EnclosureAxis,
   spend : (Int32) -> Unit raise GdsError,
 ) -> Bool raise GdsError {
   spend(outer.length())
+  let dx = if axis is AlongY { 0.0 } else { margin }
+  let dy = if axis is AlongX { 0.0 } else { margin }
   let window = BBox::new(
-    via.min_x - margin,
-    via.min_y - margin,
-    via.max_x + margin,
-    via.max_y + margin,
+    via.min_x - dx,
+    via.min_y - dy,
+    via.max_x + dx,
+    via.max_y + dy,
   )
   let expected = window.area()
   let covered = polygon_area(clip_polygon_to_bbox(outer, window))
@@ -744,15 +773,15 @@ pub fn check_drc(
               let m_r = ob.max_x - vb.max_x
               let m_b = vb.min_y - ob.min_y
               let m_t = ob.max_y - vb.max_y
-              let mut m = m_l
-              if m_r < m {
-                m = m_r
+              let x = if m_l < m_r { m_l } else { m_r }
+              let y = if m_b < m_t { m_b } else { m_t }
+              if x < -1.0e-6 || y < -1.0e-6 {
+                continue
               }
-              if m_b < m {
-                m = m_b
-              }
-              if m_t < m {
-                m = m_t
+              let m = match rule.enclosure_axis {
+                AlongX => x
+                AlongY => y
+                BothAxes => if x < y { x } else { y }
               }
               if m >= thresh - 1.0e-6 {
                 best_margin = m
@@ -761,8 +790,20 @@ pub fn check_drc(
               } else if m > best_margin {
                 best_margin = m
               }
-            } else if rect_enclosed_by_polygon(vb, opts, 0.0, spend) {
-              if rect_enclosed_by_polygon(vb, opts, thresh, spend) {
+            } else if rect_enclosed_by_polygon(
+                vb,
+                opts,
+                0.0,
+                rule.enclosure_axis,
+                spend,
+              ) {
+              if rect_enclosed_by_polygon(
+                  vb,
+                  opts,
+                  thresh,
+                  rule.enclosure_axis,
+                  spend,
+                ) {
                 best_margin = thresh
                 passed = true
                 break
@@ -771,7 +812,13 @@ pub fn check_drc(
               let mut hi = rule.threshold_dbu
               while hi - lo > 1 {
                 let mid = lo + (hi - lo) / 2
-                if rect_enclosed_by_polygon(vb, opts, mid.to_double(), spend) {
+                if rect_enclosed_by_polygon(
+                    vb,
+                    opts,
+                    mid.to_double(),
+                    rule.enclosure_axis,
+                    spend,
+                  ) {
                   lo = mid
                 } else {
                   hi = mid
@@ -784,6 +831,11 @@ pub fn check_drc(
           }
           let measured = if best_margin < 0.0 { 0.0 } else { best_margin }
           if !passed {
+            let check = match rule.enclosure_axis {
+              BothAxes => "enclosure"
+              AlongX => "X extension"
+              AlongY => "Y extension"
+            }
             violations.push({
               rule_name: rule.rule_name,
               kind: Enclosure,
@@ -794,7 +846,9 @@ pub fn check_drc(
               bbox: vb,
               poly_indices: item.orig_indices,
               message: rule.rule_name +
-              ": enclosure by (" +
+              ": " +
+              check +
+              " by (" +
               rule.enclosing_layer.to_string() +
               "," +
               rule.enclosing_datatype.to_string() +

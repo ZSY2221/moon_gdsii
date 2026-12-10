@@ -1,10 +1,10 @@
 # Bidirectional Cross-Validation Report (`ZSY2221/gdsii` vs Python `gdstk`)
 
-- **Date**: `2026-12-09 14:34:24 UTC`
-- **Module version**: `0.2.0`
+- **Date**: `2026-12-10 14:49:32 UTC`
+- **Module version**: `0.2.1`
 - **External Oracle**: `gdstk 1.0.2` (Python 3.12.12)
 - **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)
-- **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 5/5, Suite C: 16/16, Suite D: 8/8, Suite E: 8/8, Suite F: 504/504, Suite G: 3/3)
+- **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 5/5, Suite C: 16/16, Suite D: 8/8, Suite E: 8/8, Suite F: 1231/1231, Suite G: 3/3)
 
 ## Summary Accuracy Metrics
 
@@ -91,9 +91,19 @@
 
 ## Suite F — Arbitrary-edge Boolean and signed sizing
 
-- 84 layout pairs, with 504 operations per engine. Cases cover concavity, shared edges and vertices, rings with holes, keyholes, and positive/negative offset.
-- Maximum absolute area error 8.40342e-05 DBU². Maximum symmetric-difference area 0.000118067 DBU².
-- Both engines return identical contour data. Symmetric difference is the sum of the two directed difference areas on a 1e-6 DBU grid. The topology test compares components and holes after a 32 × precision inset, which removes point-only connections and sub-grid slivers.
+The matched run keeps the 84 original layout pairs and 504 operations from 0.2.0 at 1e-6 DBU. Its 0.2.0 area maximum was 8.40342e-05 DBU² (island/17deg/offset/1.25), and its symmetric-difference maximum was 1.18067e-04 DBU² (island/45deg/offset/-1.25). The 1e-7 DBU runs separately measure the effect of a finer requested grid.
+
+| Group | Grid (DBU) | Operations per engine | Max absolute area delta (DBU²) | Max symmetric-difference area (DBU²) |
+| --- | ---: | ---: | ---: | ---: |
+| Original layouts | 1e-06 | 504 | 3.09784e-05 (`hole/17deg/offset/2`) | 3.52127e-05 (`hole/17deg/offset/2`) |
+| Original layouts | 1e-07 | 504 | 1.61253e-06 (`hole/scaled_mirror/offset/2`) | 1.61253e-06 (`hole/scaled_mirror/offset/2`) |
+| Stress layouts and chains | 1e-06 | 108 | 0.00144799 (`long_trace/45deg/offset/0.0207`) | 0.00144799 (`long_trace/45deg/offset/0.0207`) |
+| Stress layouts and chains | 1e-07 | 108 | 2.24263e-06 (`acute_bevel/scaled_mirror/offset/0.4`) | 2.8958e-06 (`mask_chain/scaled_mirror/5/offset`) |
+| INT4-adjacent translation | 2.384186e-07 | 7 | 0 (`translated_single/or/0`) | 0 (`translated_single/or/0`) |
+
+Stress layouts cover an acute bevel, faceted circular contours, 20 regularly spaced holes, a 65,536:1 strip and a narrow neck. The subtractive and additive mask chains run each stage on the preceding result in both implementations.
+
+MoonBit targets return identical contour data. For standard and stress layouts, symmetric difference is the sum of the two directed difference areas at the stated grid, and topology compares components and holes after a 32-step inset to remove point contacts and rounding slivers. The translation fixture uses one representable Double step at 2e9 DBU and checks topology without insetting. gdstk receives the corresponding local coordinates for that fixture.
 
 ## Suite G — SKY130 stream interoperability
 
@@ -107,13 +117,13 @@ The two [pinned SKY130 fixtures](../tools/oracle/fixtures/sky130/SOURCE.md) are 
 
 ## Three-backend stream safety
 
-The five core tests in stream_safety_test.mbt check 50 explicit error cases and every strict prefix of the encoded INV fixture. They feed input one byte at a time and cover truncated headers and bodies, invalid record lengths and data types, misaligned REAL8, invalid UNITS and a 1,200-cell cycle. The stream decoder returns typed GdsError variants, and strict flattening detects CyclicReference.
+The core tests in stream_safety_test.mbt check 50 explicit error cases and every strict prefix of the encoded INV fixture. They feed input one byte at a time and cover truncated headers and bodies, invalid record lengths and data types, misaligned REAL8, invalid UNITS and a 1,200-cell cycle. They also verify record offsets across queued split chunks and trailing tape padding. The stream decoder returns typed GdsError variants, and strict flattening detects CyclicReference.
 
 ## Reproduction
 
 ```bash
 python -m pip install -r tools/oracle/requirements.txt
-python tools/oracle/oracle_runner.py --write-report
+python -W error::RuntimeWarning tools/oracle/oracle_runner.py --write-report
 for target in wasm-gc js native; do
   moon test --deny-warn --target "$target" stream_safety_test.mbt
 done

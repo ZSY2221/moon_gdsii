@@ -1,8 +1,8 @@
-# `moon_gdsii` (`ZSY2221/gdsii`) 0.2.0
+# `moon_gdsii` (`ZSY2221/gdsii`) 0.2.1
 
 Pure MoonBit GDSII streaming codec and layout library for hierarchical flattening, polygon Boolean and sizing, connectivity and MOS extraction, DRC/CMP, and SPICE subcircuit export. The core uses the MoonBit standard library and builds from the same source for Native, Wasm-GC, and JS.
 
-[简体中文](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/README.zh-CN.md) · [Benchmarks](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/BENCHMARK.md) · [gdstk Cross-Validation](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/ORACLE_REPORT.md) · [Ecosystem Audit](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/DEDUP_AUDIT.md) · [Live Viewer](https://zsy2221.github.io/moon_gdsii/)
+[简体中文](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/README.zh-CN.md) · [Benchmarks](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/BENCHMARK.md) · [gdstk Cross-Validation](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/ORACLE_REPORT.md) · [Ecosystem Audit](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/DEDUP_AUDIT.md) · [Live Viewer](https://zsy2221.github.io/moon_gdsii/)
 
 ## Architecture Overview
 
@@ -17,8 +17,8 @@ Pure MoonBit GDSII streaming codec and layout library for hierarchical flattenin
 | `boolean.mbt` | Pure integer-DBU orthogonal polygon Boolean engine (`boolean_op`, `boolean_or`, `boolean_and`, `boolean_sub`, `boolean_xor`, `union_layer`, `union_layer_f`, `boolean_and_f`, `boolean_sub_f`) via vertical slab decomposition, sharpest-left loop tracing, and keyhole hole-bridging |
 | `region.mbt` | Boolean and signed sizing operations for straight-edge contours, including 45° geometry and explicit holes |
 | `spatial.mbt` | Packed 2D R-tree for scanline, edge-distance, enclosure, and connectivity candidates |
-| `drc.mbt` | Union-first Manhattan DRC using R-tree candidate lookup (`check_drc`, `default_cmos_drc_rules`): keyhole-invariant slab-scanline `MinWidth`, disjoint/edge-distance `MinSpacing`, and `Enclosure` checks |
-| `connectivity.mbt` | Physical electrical net extractor & MOS device channel recognizer (`extract_nets`, `extract_mos_gates`, `default_cmos_connect_rules`) with `Active \ Poly` diffusion splitting, R-tree candidate lookup and DSU, `TEXT` label binding, and `Active ∩ Poly` W/L extraction |
+| `drc.mbt` | Union-first Manhattan DRC using R-tree candidate lookup (`check_drc`, `default_cmos_drc_rules`): keyhole-invariant slab-scanline `MinWidth`, disjoint/edge-distance `MinSpacing`, and `Enclosure` checks with selectable extension axes |
+| `connectivity.mbt` | Physical electrical net extractor & MOS device channel recognizer (`extract_nets`, `extract_mos_gates`, `default_cmos_connect_rules`) with `Active \ Poly` diffusion splitting, R-tree candidate lookup and DSU, `TEXT` label binding, `Active ∩ Poly` W/L extraction, and isolation candidates |
 | `spice.mbt` | CMOS netlist assembly, port and model mapping, and four-terminal SPICE subcircuit export |
 | `audit.mbt` | Stream, geometry, and hierarchy checks for common layout defects (`audit_bytes`, `audit_library`, rules `GDS-E001..E006`, `GDS-E101..E107`, `GDS-W001`, `GDS-W101..W106`) |
 | `samples.mbt` | Built-in deterministic IC layouts (`sample_ring_oscillator`, `sample_sram_4x4`, `sample_cmos_nand2` — all 0 audit/0 DRC — plus `sample_audit_defects` combining stream defects and 6 DRC violations) |
@@ -27,12 +27,12 @@ Pure MoonBit GDSII streaming codec and layout library for hierarchical flattenin
 
 ## Quick Start
 
-Install 0.2.0 in a separate project once the release is available on Mooncakes. To verify the release candidate, run the CLI and tests from this repository.
+Install 0.2.1 in a separate project once the release is available on Mooncakes. To verify the release candidate, run the CLI and tests from this repository.
 
 ```sh
 moon new --user example gds-hello
 cd gds-hello
-moon add ZSY2221/gdsii@0.2.0
+moon add ZSY2221/gdsii@0.2.1
 ```
 
 Replace `cmd/main/moon.pkg` with the following.
@@ -100,6 +100,16 @@ moon -C examples/gds_cli run --target wasm-gc . -- --json "$PWD/layout.gds"
 
 JSON includes layer union areas, bounding boxes, CMP, nets, MOS channels, and DRC for each top cell, plus library hierarchy and audit diagnostics. Read or decode failures exit 1, and argument errors exit 2. Successful decoding exits 0, with violations and individual analysis errors reported in the output.
 
+### Review enclosure and isolation
+
+```sh
+moon -C examples/gds_cli run --target wasm-gc . -- --json --enclosure-axis x "$PWD/layout.gds"
+```
+
+With `--json`, choose `x`, `y`, or `both` to set the axis for the built-in enclosure rules. The default `both` requires margin on both axes. Single-axis extension requires margin along the selected axis and full coverage of the enclosed geometry on the perpendicular axis. Configure individual rules with `DrcRule::with_enclosure_axis`.
+
+In each cell analysis, `netlist.isolated_net_ids` lists IDs for single-layer components with no bound label or via. These are review candidates and may include intentional unlabelled geometry or pins connected by a parent cell. The library exposes them through `NetlistReport::isolated_nets`.
+
 ### Export a SPICE subcircuit
 
 Run from the repository root. `--cell` selects the subcircuit's source cell. Omitting it requires a single top-level cell.
@@ -127,39 +137,36 @@ A SPICE simulator with four-terminal MOS and `.SUBCKT` support can consume the d
 ## Supported Geometry and Limits
 
 - The codec handles common GDSII v6.0 elements and selected metadata. Multiple `XY` records for oversized shapes are a compatibility extension. `REAL8` conversion is subject to precision and range limits. `REAL4` is decoded only.
-- Scanner working memory depends on the largest supplied chunk. Statistics also retain distinct layer keys, and full decoding retains the AST.
+- The scanner retains views of supplied immutable chunks, reads contiguous records in place, and copies records that span chunks. Byte offsets are limited to signed 32-bit integers. Statistics also retain distinct layer keys, and full decoding retains the AST.
 - Flattening caps depth at 8,192, expanded instances at 100,000, element visits at 1,000,000, and vertices at 2,000,000. CMP supports up to 4,096 tiles. Analysis work limits return descriptive errors. `clip_flattened_to_library` rejects coordinates outside the GDSII export range.
 - CMP uses integer union for snappable orthogonal geometry and floating-point integration for other simple contours. DRC reports approximate checks against the built-in CMOS example rules. MOS recognizes co-oriented rotated rectangular channels and reports unchecked candidates. Net extraction can be incomplete for non-orthogonal diffusion.
-- `region_boolean` computes union, intersection, XOR, and difference. `region_offset` and `size_layer` expand or shrink in DBU and snap output vertices to the requested precision. Gaps, edges, and holes below that precision may merge or disappear.
+- `region_boolean` computes union, intersection, XOR, and difference. `region_offset` and `size_layer` expand or shrink straight-edge contours in DBU. The region engine snaps input and output vertices to the requested grid and uses a local grid origin when world-coordinate indices exceed exact integer precision. Gaps, edges, and holes below the requested precision may merge or disappear.
 
-## 0.2.0 Measurements
+## 0.2.1 Measurements
 
-### Spatial Index
+### Streaming and Large Layouts
 
-The table gives speedups for the same tiled ring-oscillator layout from `2ad48ea` to 0.2.0. The R-tree reduces candidates for scanline, DRC, and connectivity checks. Dense overlap can still produce many candidate pairs.
+The 4 MiB fixture contains 65,536 rectangles and 327,688 records. Identical input is split into chunks of at most 64 KiB before timing. These values are median times in milliseconds from release builds in WSL, using `c03cce6` as the 0.2.0 baseline.
 
-| Flattened polygons | Backend | DRC | Net extraction | MOS extraction |
-| ---: | --- | ---: | ---: | ---: |
-| 7,552 | Native | 2.71× | 1.47× | 2.10× |
-| 7,552 | Wasm-GC | 2.89× | 1.66× | 3.11× |
-| 7,552 | JS | 2.88× | 1.75× | 2.59× |
-| 16,992 | Native | 4.27× | 2.46× | 4.33× |
-| 16,992 | Wasm-GC | 4.47× | 2.42× | 4.17× |
-| 16,992 | JS | 3.55× | 2.36× | 2.45× |
+| Backend | Chunked decode (ms) | Statistics scan (ms) |
+| --- | ---: | ---: |
+| Native | 60.85 → 48.53 | 29.46 → 18.03 |
+| Wasm-GC | 76.50 → 52.96 | 36.22 → 20.28 |
+| JS | 137.91 → 76.28 | 86.44 → 35.87 |
 
-The three backends use identical GDSII input. The performance report includes absolute timings, `gdstk` parse and flatten comparisons, and reproduction commands. [Benchmark Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/BENCHMARK.md)
+The benchmark report also records parse, flatten, DRC, and extraction timings for 57,112 flattened polygons, `gdstk` reference timings, and the historical R-tree comparison from `2ad48ea` to 0.2.0. [Benchmark Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/BENCHMARK.md)
 
 ### Boolean, Sizing, PDK, and SPICE Regression
 
-- Both Web engines passed 504 Boolean and signed sizing comparisons with `gdstk` 1.0.2 across 84 layouts. Maximum absolute area error was `8.40342e-05 DBU²` and maximum symmetric-difference area was `1.18067e-04 DBU²`. Topology checks compare components and holes after a 32-grid-step inset.
-- Two genuine SKY130 cells and one process-feature fixture passed bidirectional round trips. The process fixture exercises nested AREF/SREF, mirrors, free-angle rotation, PATH caps 0/1/2/4, element properties, and coordinates near the INT4 limits. [Oracle Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/docs/ORACLE_REPORT.md) · [SKY130 Provenance](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/tools/oracle/fixtures/sky130/SOURCE.md)
+- On the original 504 Boolean and signed sizing operations at a grid of `1e-6 DBU`, the maximum absolute area error against `gdstk` 1.0.2 fell from `8.40342e-05` to `3.09784e-05 DBU²`. The maximum symmetric-difference area fell from `1.18067e-04` to `3.52127e-05 DBU²`. Each Web engine passed 1,231 geometry operations and 1,284 oracle checks overall. Added geometry coverage includes finer grids, stress contours, chained operations, and translations near the INT4 limits.
+- Two genuine SKY130 cells and one process-feature fixture passed bidirectional round trips. The process fixture exercises nested AREF/SREF, mirrors, free-angle rotation, PATH caps 0/1/2/4, element properties, and coordinates near the INT4 limits. [Oracle Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/docs/ORACLE_REPORT.md) · [SKY130 Provenance](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/tools/oracle/fixtures/sky130/SOURCE.md)
 - CLI regression on all three backends verifies topology, polarity, W/L, and supply connectivity for 112 MOS devices in INV (2), NAND2 (4), a five-stage ring oscillator (10), and a routed 4×4 six-transistor SRAM (96).
 
 ### Reproduce the Release Checks
 
 Release verification uses `moon 0.1.20261207`, `moonc v1.0.0-rc2`, and Linux Node.js 24 in WSL. External comparison uses Python 3.12 in a virtual environment.
 
-Fifty malformed-input cases cover record lengths, truncation, cycles, and invalid real encoding. The stream regression also checks every truncated prefix of the inverter fixture.
+Each core backend passes 223 tests, up from 212 in 0.2.0. Fifty malformed-input cases cover record lengths, truncation, cycles, and invalid real encoding. The stream regression also checks every truncated prefix of the inverter fixture.
 
 ```sh
 python3 -m venv tools/oracle/venv
@@ -210,4 +217,4 @@ Release engines are built on Linux. Run `node tools/build_web.mjs --refresh` on 
 
 ## License
 
-The core library is licensed under Apache-2.0. The distributed JS and Wasm-GC engines include Apache-2.0 MoonBit core and the BSD-3-Clause Go `strconv` Eisel-Lemire floating-point parser and tables. The JS header carries the complete Go BSD-3-Clause notice. The deployed engines also ship with a plain-text copy of the third-party notices. [Project License](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/LICENSE) · [Third-Party Notices](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/THIRD_PARTY_NOTICES.md) · [Engine Notice Copy](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.0/web/engine/THIRD_PARTY_NOTICES.txt)
+The core library is licensed under Apache-2.0. The distributed JS and Wasm-GC engines include Apache-2.0 MoonBit core and the BSD-3-Clause Go `strconv` Eisel-Lemire floating-point parser and tables. The JS header carries the complete Go BSD-3-Clause notice. The deployed engines also ship with a plain-text copy of the third-party notices. [Project License](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/LICENSE) · [Third-Party Notices](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/THIRD_PARTY_NOTICES.md) · [Engine Notice Copy](https://github.com/ZSY2221/moon_gdsii/blob/v0.2.1/web/engine/THIRD_PARTY_NOTICES.txt)

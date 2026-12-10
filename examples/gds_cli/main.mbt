@@ -213,7 +213,11 @@ fn analysis_json(run : () -> Json raise @gdsii.GdsError) -> Json {
 }
 
 ///|
-fn cell_report(lib : @gdsii.GdsLibrary, name : String) -> Json {
+fn cell_report(
+  lib : @gdsii.GdsLibrary,
+  name : String,
+  enclosure_axis : @gdsii.EnclosureAxis,
+) -> Json {
   let density = analysis_json(() => {
     let rep = @gdsii.analyze_density(lib, name)
     Json::object({
@@ -248,6 +252,7 @@ fn cell_report(lib : @gdsii.GdsLibrary, name : String) -> Json {
     Json::object({
       "count": Json(rep.net_count),
       "incomplete_diffusion": Json(rep.incomplete_diffusion),
+      "isolated_net_ids": Json(rep.isolated_nets().map(fn(net) { net.id })),
       "nets": Json::array(
         rep.nets.map(fn(net) {
           Json::object({
@@ -272,8 +277,18 @@ fn cell_report(lib : @gdsii.GdsLibrary, name : String) -> Json {
     })
   })
   let drc = analysis_json(() => {
-    let rep = @gdsii.check_drc(lib, name)
+    let rules = @gdsii.default_cmos_drc_rules().map(fn(rule) {
+      rule.with_enclosure_axis(enclosure_axis)
+    })
+    let rep = @gdsii.check_drc(lib, name, rules~)
     Json::object({
+      "enclosure_axis": Json(
+        match enclosure_axis {
+          BothAxes => "both"
+          AlongX => "x"
+          AlongY => "y"
+        },
+      ),
       "rules_configured": Json(rep.rules_checked),
       "rules_applied": Json(rep.rules_applied),
       "violation_count": Json(rep.violation_count),
@@ -307,6 +322,7 @@ fn inspect_file(
   json : Bool,
   spice : Bool,
   cell : String?,
+  enclosure_axis : @gdsii.EnclosureAxis,
 ) -> Int32 {
   let bytes = @fs.read_file_to_bytes(path) catch {
     error => {
@@ -395,7 +411,9 @@ fn inspect_file(
         ),
       }),
       "audit": report_json(audit),
-      "analyses": Json::array(targets.map(fn(name) { cell_report(lib, name) })),
+      "analyses": Json::array(
+        targets.map(fn(name) { cell_report(lib, name, enclosure_axis) }),
+      ),
     }).stringify(indent=2),
   )
   0
@@ -434,12 +452,30 @@ fn main {
   let mut spice = false
   let mut options = true
   let mut expect_cell = false
-  let usage = "Usage: gds_cli [--json | --spice [--cell NAME]] [--] FILE.gds (no arguments runs the built-in demo)"
+  let mut expect_axis = false
+  let mut enclosure_axis : @gdsii.EnclosureAxis? = None
+  let usage = "Usage: gds_cli [--json [--enclosure-axis x|y|both] | --spice [--cell NAME]] [--] FILE.gds (no arguments runs the built-in demo)"
   for i = prefix; i < argv.length(); i = i + 1 {
     let arg = argv[i]
     if expect_cell {
       cell = Some(arg)
       expect_cell = false
+      continue
+    }
+    if expect_axis {
+      enclosure_axis = match arg {
+        "both" => Some(BothAxes)
+        "x" => Some(AlongX)
+        "y" => Some(AlongY)
+        _ => {
+          print_cli_error(
+            "", "Expected x, y, or both for --enclosure-axis", json,
+          )
+          @env.exit(2)
+          None
+        }
+      }
+      expect_axis = false
       continue
     }
     if options && arg == "--help" {
@@ -450,6 +486,8 @@ fn main {
       json = true
     } else if options && arg == "--spice" {
       spice = true
+    } else if options && arg == "--enclosure-axis" && enclosure_axis is None {
+      expect_axis = true
     } else if options && arg == "--cell" && cell is None {
       expect_cell = true
     } else if options && arg == "--" {
@@ -461,13 +499,23 @@ fn main {
       path = Some(arg)
     }
   }
-  if expect_cell || (spice && json) || (!spice && cell is Some(_)) {
+  if expect_cell ||
+    expect_axis ||
+    (spice && json) ||
+    (!spice && cell is Some(_)) ||
+    (!json && enclosure_axis is Some(_)) {
     print_cli_error("", usage, json)
     @env.exit(2)
   }
   match path {
     Some(file) => {
-      let status = inspect_file(file, json, spice, cell)
+      let status = inspect_file(
+        file,
+        json,
+        spice,
+        cell,
+        enclosure_axis.unwrap_or(BothAxes),
+      )
       if status != 0 {
         @env.exit(status)
       }

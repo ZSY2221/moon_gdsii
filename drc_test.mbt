@@ -389,3 +389,72 @@ test "non-Manhattan metal notch cuts into contact enclosure between corners" {
   assert_eq(unmatched.rules_checked, 1)
   assert_eq(unmatched.rules_applied, 0)
 }
+
+///|
+fn directional_enclosure_test_lib(outer : @gdsii.Boundary) -> @gdsii.GdsLibrary {
+  @gdsii.GdsLibrary::new("DIR", cells=[
+    @gdsii.GdsCell::new("TOP", elements=[
+      Boundary(@gdsii.Boundary::rect(6, 0, 100, 100, 300, 300)),
+      Boundary(outer),
+    ]),
+  ])
+}
+
+///|
+fn directional_enclosure_test_rule() -> @gdsii.DrcRule {
+  @gdsii.DrcRule::new("CO.EXT.M1", Enclosure, 6, 0, 30, enclosing_layer=7)
+}
+
+///|
+test "enclosure can require directional extension with full perpendicular coverage" {
+  let lib = directional_enclosure_test_lib(
+    @gdsii.Boundary::rect(7, 0, 60, 97, 340, 303),
+  )
+  let rule = directional_enclosure_test_rule()
+  let both = @gdsii.check_drc(lib, "TOP", rules=[rule])
+  let x = @gdsii.check_drc(lib, "TOP", rules=[rule.with_enclosure_axis(AlongX)])
+  let y = @gdsii.check_drc(lib, "TOP", rules=[rule.with_enclosure_axis(AlongY)])
+  assert_eq(both.violations[0].measured_dbu, 3.0)
+  assert_eq(x.violation_count, 0)
+  assert_eq(y.violations[0].measured_dbu, 3.0)
+  assert_true(y.violations[0].message.contains("Y extension"))
+}
+
+///|
+test "directional extension catches a concave notch inside the expanded window" {
+  let outer = @gdsii.Boundary::new(7, 0, [
+    @gdsii.Point::new(0, 0),
+    @gdsii.Point::new(500, 0),
+    @gdsii.Point::new(500, 150),
+    @gdsii.Point::new(325, 150),
+    @gdsii.Point::new(325, 250),
+    @gdsii.Point::new(500, 250),
+    @gdsii.Point::new(500, 410),
+    @gdsii.Point::new(0, 410),
+    @gdsii.Point::new(0, 0),
+  ])
+  let lib = directional_enclosure_test_lib(outer)
+  let rule = directional_enclosure_test_rule()
+  let x = @gdsii.check_drc(lib, "TOP", rules=[rule.with_enclosure_axis(AlongX)])
+  let y = @gdsii.check_drc(lib, "TOP", rules=[rule.with_enclosure_axis(AlongY)])
+  assert_eq(x.violations[0].measured_dbu, 25.0)
+  assert_eq(y.violation_count, 0)
+}
+
+///|
+test "extension rejects uncovered perpendicular geometry at zero threshold" {
+  let lib = directional_enclosure_test_lib(
+    @gdsii.Boundary::rect(7, 0, 50, 105, 350, 310),
+  )
+  let rule = @gdsii.DrcRule::new(
+    "CO.EXT.M1",
+    Enclosure,
+    6,
+    0,
+    0,
+    enclosing_layer=7,
+  )
+  let x = @gdsii.check_drc(lib, "TOP", rules=[rule.with_enclosure_axis(AlongX)])
+  assert_eq(x.violation_count, 1)
+  assert_eq(x.violations[0].measured_dbu, 0.0)
+}

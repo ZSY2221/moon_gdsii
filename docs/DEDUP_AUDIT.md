@@ -35,6 +35,6 @@ All queries executed on `2026-12-08`:
 | `zhuguiyuan/eda-router@0.1.3` | Place & Route | Congestion-aware routing | Routing topology before GDSII stream-out |
 | `001-Elsa/gerberguard@0.1.0` | PCB Manufacturing | RS-274X Gerber (board level) | Adjacent board preflight, distinct from IC silicon mask GDSII |
 | `IvanAXu/BioSeqs@0.1.16` | Bioinformatics (`edaseq_demo`) | Sequence analysis | Unrelated |
-| **`ZSY2221/gdsii@0.2.0`** | **IC Physical Layout & Tapeout** | **Calma GDSII v6.0 binary stream** | **Adds layout hierarchy, polygon sizing, DRC, and four-terminal SPICE export** |
+| **`ZSY2221/gdsii@0.2.1`** | **IC Physical Layout & Tapeout** | **Calma GDSII v6.0 binary stream** | **Adds layout hierarchy, polygon sizing, DRC, and four-terminal SPICE export** |
 
 The 0.2.0 export provides a SPICE subcircuit boundary for simulators that accept four-terminal MOS devices. The checked `hsy-bit/moonbit-circuit-solver` parser models MOS with D/G/S and a model name. Its representation needs B and W/L support to preserve the deck in full. [Downstream parser](https://github.com/hsy-bit/moonbit-circuit-solver/blob/249fad4b2863a4a81cb13a6c7a4924b2e13fa2b0/src/spice/parser.mbt#L228)

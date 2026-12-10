@@ -26,22 +26,40 @@ pub fn Region::area(self : Region) -> Double {
 
 ///|
 priv struct RegionGrid {
-  origin : PointF
   precision : Double
+  phase : PointF
+}
+
+///|
+fn align_axis(value : Double, precision : Double) -> Double raise GdsError {
+  let scaled = value / precision
+  // Rebasing still works when the global lattice index exceeds Double's
+  // integer precision. Only align axes whose index fits exactly.
+  if scaled.abs() < 4.5e15 {
+    let snapped = scaled.round() * precision
+    if !snapped.is_finite() {
+      raise GdsError::InvalidGeometry(
+        "Boolean lattice is outside finite world coordinates",
+      )
+    }
+    snapped
+  } else {
+    value
+  }
 }
 
 ///|
 fn RegionGrid::key(self : RegionGrid, p : PointF) -> (Int64, Int64) {
-  let x = ((p.x - self.origin.x) / self.precision + 0.5).floor()
-  let y = ((p.y - self.origin.y) / self.precision + 0.5).floor()
+  let x = ((p.x - self.phase.x) / self.precision + 0.5).floor()
+  let y = ((p.y - self.phase.y) / self.precision + 0.5).floor()
   (x.to_int64(), y.to_int64())
 }
 
 ///|
 fn RegionGrid::point(self : RegionGrid, key : (Int64, Int64)) -> PointF {
   PointF::new(
-    self.origin.x + key.0.to_double() * self.precision,
-    self.origin.y + key.1.to_double() * self.precision,
+    self.phase.x + key.0.to_double() * self.precision,
+    self.phase.y + key.1.to_double() * self.precision,
   )
 }
 
@@ -79,6 +97,50 @@ fn point_delta(a : PointF, b : PointF) -> PointF {
 ///|
 fn point_step(p : PointF, direction : PointF, t : Double) -> PointF {
   PointF::new(p.x + direction.x * t, p.y + direction.y * t)
+}
+
+///|
+fn translated_ring(ring : Array[PointF], offset : PointF) -> Array[PointF] {
+  ring.map(fn(p) { PointF::new(p.x + offset.x, p.y + offset.y) })
+}
+
+///|
+fn translated_regions(
+  regions : Array[Region],
+  offset : PointF,
+) -> Array[Region] {
+  if offset.x == 0.0 && offset.y == 0.0 {
+    regions
+  } else {
+    regions.map(fn(region) {
+      Region::new(
+        translated_ring(region.outer, offset),
+        holes=region.holes.map(fn(ring) { translated_ring(ring, offset) }),
+      )
+    })
+  }
+}
+
+///|
+fn restore_region_origin(
+  regions : Array[Region],
+  origin : PointF,
+) -> Array[Region] raise GdsError {
+  let world = translated_regions(regions, origin)
+  for region in world {
+    for ring in [region.outer, ..region.holes] {
+      for i, point in ring {
+        if !point.x.is_finite() ||
+          !point.y.is_finite() ||
+          (i > 0 && point == ring[i - 1]) {
+          raise GdsError::InvalidGeometry(
+            "Boolean contour exceeds world-coordinate precision",
+          )
+        }
+      }
+    }
+  }
+  world
 }
 
 ///|
@@ -335,9 +397,87 @@ fn assemble_regions(
 }
 
 ///|
+fn adjacent_grid_terminal(
+  degrees : Map[(Int64, Int64), Int32],
+  from : (Int64, Int64),
+  degree : Int32,
+) -> (Int64, Int64)? {
+  let mut found = None
+  for dx = -1L; dx <= 1L; dx = dx + 1L {
+    for dy = -1L; dy <= 1L; dy = dy + 1L {
+      let candidate = (from.0 + dx, from.1 + dy)
+      if degrees.get(candidate) == Some(degree) {
+        if found is Some(_) {
+          return None
+        }
+        found = Some(candidate)
+      }
+    }
+  }
+  found
+}
+
+///|
+/// Resolve a single-cell gap only when each terminal has exactly one
+/// possible opposite terminal within its eight neighbors. Leave ambiguous
+/// or larger gaps as geometry errors.
+fn close_grid_gaps(edges : Array[RegionBoundary]) -> Bool {
+  let degrees : Map[(Int64, Int64), Int32] = Map([])
+  for edge in edges {
+    degrees[edge.from] = degrees.get(edge.from).unwrap_or(0) + 1
+    degrees[edge.to] = degrees.get(edge.to).unwrap_or(0) - 1
+  }
+  let repairs : Array[RegionBoundary] = []
+  for from, degree in degrees {
+    if degree < 0 {
+      if degree != -1 {
+        return false
+      }
+      guard adjacent_grid_terminal(degrees, from, 1) is Some(to) else {
+        return false
+      }
+      if adjacent_grid_terminal(degrees, to, -1) != Some(from) {
+        return false
+      }
+      repairs.push({ from, to, visited: false, })
+    } else if degree > 1 {
+      return false
+    }
+  }
+  if repairs.is_empty() {
+    return false
+  }
+  let zero = (0L, 0L)
+  let spans = edges.map(fn(edge) {
+    (vertex_direction(zero, edge.from), vertex_direction(zero, edge.to))
+  })
+  let index = SpatialIndex::new(
+    spans.mapi(fn(i, span) { (i, segment_bounds(span.0, span.1)) }),
+  )
+  for repair in repairs {
+    let a = vertex_direction(zero, repair.from)
+    let b = vertex_direction(zero, repair.to)
+    for i in index.query(segment_bounds(a, b)) {
+      let (c, d) = spans[i]
+      if segments_strictly_cross(a, b, c, d) {
+        return false
+      }
+    }
+  }
+  for edge in edges {
+    edge.visited = false
+  }
+  for repair in repairs {
+    edges.push(repair)
+  }
+  true
+}
+
+///|
 /// Computes a Boolean on filled regions with arbitrary straight edges. Uses an
 /// even-odd fill within each input region, union within each operand, and
-/// snaps output vertices to a grid of the requested precision in DBU.
+/// snaps input and output vertices to the requested DBU lattice. For coordinates
+/// whose grid indices exceed Double's integer precision, uses a local lattice.
 pub fn region_boolean(
   a : Array[Region],
   b : Array[Region],
@@ -375,26 +515,34 @@ pub fn region_boolean(
       "Boolean coordinate span exceeds precision grid",
     )
   }
+  // Classification and loop assembly use local coordinates. Subtracting
+  // the layout origin prevents world position from setting the ray tolerance.
+  let origin = PointF::new(box.min_x, box.min_y)
+  let shift = PointF::new(-origin.x, -origin.y)
   let grid : RegionGrid = {
-    origin: PointF::new(box.min_x, box.min_y),
     precision,
+    phase: PointF::new(
+      align_axis(origin.x, precision) - origin.x,
+      align_axis(origin.y, precision) - origin.y,
+    ),
   }
   let segments : Array[RegionSegment] = []
   let edge_boxes : Array[(Int32, BBox)] = []
+  let kernel : RegionGrid = { precision: 1.0, phase: PointF::new(0.0, 0.0), }
   let regions : Array[Array[Array[PointF]]] = []
   let region_boxes : Array[(Int32, BBox)] = []
   for operand in [a, b] {
-    for region in operand {
-      let rings = [region.outer, ..region.holes]
+    for region in translated_regions(operand, shift) {
+      let rings = [region.outer, ..region.holes].map(fn(ring) {
+        ring.map(fn(p) { kernel.point(grid.key(p)) })
+      })
       regions.push(rings)
-      region_boxes.push(
-        (regions.length() - 1, polygon_bbox(region.outer).unwrap()),
-      )
+      region_boxes.push((regions.length() - 1, polygon_bbox(rings[0]).unwrap()))
       for ring in rings {
         for i, from in ring {
           let to = ring[(i + 1) % ring.length()]
-          let k0 = grid.key(from)
-          let k1 = grid.key(to)
+          let k0 = kernel.key(from)
+          let k1 = kernel.key(to)
           if k0 != k1 {
             edge_boxes.push((segments.length(), segment_bounds(from, to)))
             segments.push({
@@ -423,7 +571,7 @@ pub fn region_boolean(
             "Boolean arrangement exceeds 4000000 edge pairs",
           )
         }
-        split_at_intersection(edge, segments[j], grid)
+        split_at_intersection(edge, segments[j], kernel)
       }
     }
   }
@@ -434,7 +582,7 @@ pub fn region_boolean(
     edge.cuts.sort_by(fn(a, b) { a.t.compare(b.t) })
     let n = unit_f(PointF::new(-edge.direction.y, edge.direction.x))
     let reverse = PointF::new(-n.x, -n.y)
-    let cut_tolerance = segment_parameter_tolerance(edge.direction, precision)
+    let cut_tolerance = segment_parameter_tolerance(edge.direction, 1.0)
     for i = 1; i < edge.cuts.length(); i = i + 1 {
       let lo = edge.cuts[i - 1]
       let hi = edge.cuts[i]
@@ -442,7 +590,10 @@ pub fn region_boolean(
         continue
       }
       let mid = point_step(edge.from, edge.direction, (lo.t + hi.t) * 0.5)
-      let epsilon = precision * 1.0e-5 + (mid.x.abs() + mid.y.abs()) * 4.0e-16
+      let rounding = 1.0e-5 + (mid.x.abs() + mid.y.abs()) * 4.0e-16
+      // The tolerance must never erase a grid-resolved interval elsewhere
+      // in a wide layout.
+      let epsilon = if rounding < 0.25 { rounding } else { 0.25 }
       let window = BBox::new(mid.x, mid.y, mid.x, mid.y)
       let mut a_l = false
       let mut a_r = false
@@ -475,7 +626,56 @@ pub fn region_boolean(
       }
     }
   }
-  assemble_regions(boundaries, grid)
+  let contours = boundaries.filter(fn(edge) {
+    !seen.contains((edge.to, edge.from))
+  })
+  let assembled = assemble_regions(contours, kernel) catch {
+    InvalidGeometry(message) if message.has_prefix(
+        "Boolean contour did not close",
+      ) &&
+      close_grid_gaps(contours) => assemble_regions(contours, kernel)
+    error => raise error
+  }
+  let local_result = assembled.map(fn(region) {
+    Region::new(
+      region.outer.map(fn(p) { grid.point(kernel.key(p)) }),
+      holes=region.holes.map(fn(ring) {
+        ring.map(fn(p) { grid.point(kernel.key(p)) })
+      }),
+    )
+  })
+  restore_region_origin(local_result, origin)
+}
+
+///|
+fn simplify_sizing_ring(
+  ring : Array[PointF],
+  precision : Double,
+) -> Array[PointF] {
+  let count = ring.length() - 1
+  if count < 4 {
+    return ring
+  }
+  let result = [ring[0]]
+  let mut previous_removed = false
+  for i = 1; i < count; i = i + 1 {
+    let before = point_delta(ring[i], ring[i - 1])
+    let after = point_delta(ring[i + 1], ring[i])
+    let chord = point_delta(ring[i + 1], ring[i - 1])
+    let along = before.x * after.x + before.y * after.y
+    let near = cross_f(before, after).abs() <=
+      0.75 * precision * @math.hypot(chord.x, chord.y)
+    let remove = !previous_removed && along > 0.0 && near
+    if !remove {
+      result.push(ring[i])
+    }
+    previous_removed = remove
+  }
+  if result.length() < 3 {
+    return ring
+  }
+  result.push(result[0])
+  result
 }
 
 ///|
@@ -485,44 +685,48 @@ fn add_offset_band(
   distance : Double,
   miter_limit : Double,
 ) -> Unit {
-  // Arrangement output is closed and has no zero-length edges.
   let count = ring.length() - 1
   let abs_d = distance.abs()
-  for i = 0; i < count; i = i + 1 {
+  let directions = Array::makei(count, fn(i) {
+    unit_f(point_delta(ring[i + 1], ring[i]))
+  })
+  let joins : Array[(PointF, PointF)] = Array::makei(count, fn(i) {
     let current = ring[i]
-    let next = ring[i + 1]
-    let prev = ring[(i + count - 1) % count]
-    let u = unit_f(point_delta(current, prev))
-    let v = unit_f(point_delta(next, current))
+    let u = directions[(i + count - 1) % count]
+    let v = directions[i]
     let prev_normal = PointF::new(u.y, -u.x)
     let next_normal = PointF::new(v.y, -v.x)
     let p = point_step(current, prev_normal, distance)
     let q = point_step(current, next_normal, distance)
-    bands.push(
-      Region::new([current, next, point_step(next, next_normal, distance), q]),
-    )
     let corner = cross_f(u, v)
     if corner * distance > abs_d * 1.0e-12 {
-      let miter_step = cross_f(point_delta(q, p), v) / corner
-      let tip = point_step(p, u, miter_step)
-      let d = point_delta(tip, current)
-      if d.x * d.x + d.y * d.y <=
-        miter_limit * miter_limit * distance * distance {
-        bands.push(Region::new([current, p, tip, q]))
-      } else {
-        let angle = @math.atan2(corner.abs(), u.x * v.x + u.y * v.y)
-        let bevel = abs_d * @math.tan(angle * 0.25)
-        bands.push(
-          Region::new([
-            current,
-            p,
-            point_step(p, u, bevel),
-            point_step(q, v, -bevel),
-            q,
-          ]),
+      let dot = u.x * v.x + u.y * v.y
+      let scale = 1.0 + dot
+      if scale >= 2.0 / (miter_limit * miter_limit) {
+        let tip = PointF::new(
+          current.x + (prev_normal.x + next_normal.x) * distance / scale,
+          current.y + (prev_normal.y + next_normal.y) * distance / scale,
         )
+        return (tip, tip)
       }
+      let angle = @math.atan2(corner.abs(), dot)
+      let bevel = abs_d * @math.tan(angle * 0.25)
+      bands.push(
+        Region::new([
+          current,
+          p,
+          point_step(p, u, bevel),
+          point_step(q, v, -bevel),
+          q,
+        ]),
+      )
     }
+    (p, q)
+  })
+  for i = 0; i < count; i = i + 1 {
+    bands.push(
+      Region::new([ring[i], ring[i + 1], joins[(i + 1) % count].0, joins[i].1]),
+    )
   }
 }
 
@@ -541,19 +745,36 @@ pub fn region_offset(
       "Sizing requires a finite distance and miter limit >= 2",
     )
   }
-  let merged = region_boolean(input, [], Union, precision~)
-  if distance.abs() < precision * 0.5 || merged.is_empty() {
-    return merged
+  if !precision.is_finite() || precision <= 0.0 {
+    raise GdsError::InvalidGeometry(
+      "Boolean precision must be positive and finite",
+    )
   }
+  let anchor = if input.get(0) is Some(region) && region.outer.get(0) is Some(p) {
+    PointF::new(align_axis(p.x, precision), align_axis(p.y, precision))
+  } else {
+    PointF::new(0.0, 0.0)
+  }
+  let shifted = translated_regions(input, PointF::new(-anchor.x, -anchor.y))
+  let merged = region_boolean(shifted, [], Union, precision~)
+  if distance.abs() < precision * 0.5 || merged.is_empty() {
+    return restore_region_origin(merged, anchor)
+  }
+  let prepared = merged.map(fn(region) {
+    Region::new(
+      simplify_sizing_ring(region.outer, precision),
+      holes=region.holes.map(fn(ring) { simplify_sizing_ring(ring, precision) }),
+    )
+  })
   let bands : Array[Region] = []
-  for region in merged {
+  for region in prepared {
     add_offset_band(bands, region.outer, distance, miter_limit)
     for hole in region.holes {
       add_offset_band(bands, hole, distance, miter_limit)
     }
   }
-  region_boolean(
-    merged,
+  let sized = region_boolean(
+    prepared,
     bands,
     if distance > 0.0 {
       Union
@@ -562,6 +783,7 @@ pub fn region_offset(
     },
     precision~,
   )
+  restore_region_origin(sized, anchor)
 }
 
 ///|

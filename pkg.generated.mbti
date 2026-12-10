@@ -268,10 +268,12 @@ pub struct DrcRule {
   datatype : Int32
   enclosing_layer : Int32
   enclosing_datatype : Int32
+  enclosure_axis : EnclosureAxis
   threshold_dbu : Int32
   message : String
 }
 pub fn DrcRule::new(String, DrcRuleKind, Int32, Int32, Int32, enclosing_layer? : Int32, enclosing_datatype? : Int32, message? : String) -> Self
+pub fn DrcRule::with_enclosure_axis(Self, EnclosureAxis) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) enum DrcRuleKind {
@@ -291,6 +293,13 @@ pub struct DrcViolation {
   bbox : BBox
   poly_indices : Array[Int32]
   message : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum EnclosureAxis {
+  BothAxes
+  AlongX
+  AlongY
 }
 
 #derive(Eq, @debug.Debug)
@@ -420,6 +429,7 @@ pub struct NetlistReport {
   poly_to_net : Array[Int32]
   incomplete_diffusion : Bool
 }
+pub fn NetlistReport::isolated_nets(Self) -> Array[ExtractedNet]
 
 #derive(Eq, @debug.Debug)
 pub struct Node {

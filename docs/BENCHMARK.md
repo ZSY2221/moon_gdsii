@@ -41,7 +41,7 @@ The index reduces candidate comparisons in sparse layouts. Dense overlap can sti
 
 A 22×22 AREF of the oscillator expands nested SREFs into 57,112 polygons. The 2,448-byte stream yields 0 DRC violations, 3,388 nets and 4,840 MOS channels on each backend. Stream SHA-256 is `44f1e83410315533df510f66b1b7725d6ad000defafb150947e00b6b3f59ffd8`.
 
-Cells show `c03cce6` → 0.2.1 round-one medians. Both trees compile the same driver in release mode and run seven calibrated benchmark batches per operation. DRC, net and MOS timings include flattening. The retained change is in record scanning. Flatten, DRC and extraction use the same implementations as the baseline, so the observed shifts on those paths describe run-to-run variation.
+Cells show `c03cce6` → 0.2.1 scanner-candidate medians. Both trees compile the same driver in release mode and run seven calibrated benchmark batches per operation. DRC, net and MOS timings include flattening. The retained change is in record scanning. Flatten, DRC and extraction use the same implementations as the baseline, so the observed shifts on those paths describe run-to-run variation.
 
 | Backend | Parse (µs) | Flatten (ms) | DRC (ms) | Nets (ms) | MOS (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |

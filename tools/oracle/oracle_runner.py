@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 import gdstk
 
-from geometry_suite import run_geometry_suite
+from geometry_suite import geometry_summary, run_geometry_checks
 from pdk_suite import run_pdk_suite
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -778,6 +778,8 @@ def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g):
     max_area_a = max(max(r[1]["wasm-gc"]["area_err_user2"], r[1]["js"]["area_err_user2"]) for r in rows_a)
     max_area_b = max(r[2] for r in rows_b)
 
+    geometry_count = sum(len(rows) for _, _, rows in rows_f)
+
     module_version = next(
         line.split('"')[1] for line in (ROOT / "moon.mod").read_text(encoding="utf-8").splitlines()
         if line.startswith("version =")
@@ -789,7 +791,7 @@ def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g):
         f"- **Module version**: `{module_version}`",
         f"- **External Oracle**: `gdstk {gdstk.__version__}` (Python {sys.version.split()[0]})",
         "- **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)",
-        f"- **Result**: **ALL PASSED** (Suite A: {len(rows_a)}/{len(rows_a)}, Suite B: {len(rows_b)}/{len(rows_b)}, Suite C: {len(rows_c)}/{len(rows_c)}, Suite D: {len(rows_d)}/{len(rows_d)}, Suite E: {len(rows_e)}/{len(rows_e)}, Suite F: {len(rows_f)}/{len(rows_f)}, Suite G: {len(rows_g)}/{len(rows_g)})",
+        f"- **Result**: **ALL PASSED** (Suite A: {len(rows_a)}/{len(rows_a)}, Suite B: {len(rows_b)}/{len(rows_b)}, Suite C: {len(rows_c)}/{len(rows_c)}, Suite D: {len(rows_d)}/{len(rows_d)}, Suite E: {len(rows_e)}/{len(rows_e)}, Suite F: {geometry_count}/{geometry_count}, Suite G: {len(rows_g)}/{len(rows_g)})",
         "",
         "## Summary Accuracy Metrics",
         "",
@@ -850,9 +852,22 @@ def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g):
         "",
         "## Suite F — Arbitrary-edge Boolean and signed sizing",
         "",
-        f"- {len(rows_f) // 6} layout pairs, with {len(rows_f)} operations per engine. Cases cover concavity, shared edges and vertices, rings with holes, keyholes, and positive/negative offset.",
-        f"- Maximum absolute area error {max(r[1] for r in rows_f):.6g} DBU². Maximum symmetric-difference area {max(r[2] for r in rows_f):.6g} DBU².",
-        "- Both engines return identical contour data. Symmetric difference is the sum of the two directed difference areas on a 1e-6 DBU grid. The topology test compares components and holes after a 32 × precision inset, which removes point-only connections and sub-grid slivers.",
+        "The matched run keeps the 84 original layout pairs and 504 operations from 0.2.0 at 1e-6 DBU. Its 0.2.0 area maximum was 8.40342e-05 DBU² (island/17deg/offset/1.25), and its symmetric-difference maximum was 1.18067e-04 DBU² (island/45deg/offset/-1.25). The 1e-7 DBU runs separately measure the effect of a finer requested grid.",
+        "",
+        "| Group | Grid (DBU) | Operations per engine | Max absolute area delta (DBU²) | Max symmetric-difference area (DBU²) |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for label, precision, rows in rows_f:
+        worst_area, worst_symmetric = geometry_summary(rows)
+        lines.append(
+            f"| {label} | {precision:.7g} | {len(rows)} | {worst_area[1]:.6g}"
+            f" (`{worst_area[0]}`) | {worst_symmetric[2]:.6g} (`{worst_symmetric[0]}`) |"
+        )
+    lines += [
+        "",
+        "Stress layouts cover an acute bevel, faceted circular contours, 20 regularly spaced holes, a 65,536:1 strip and a narrow neck. The subtractive and additive mask chains run each stage on the preceding result in both implementations.",
+        "",
+        "MoonBit targets return identical contour data. For standard and stress layouts, symmetric difference is the sum of the two directed difference areas at the stated grid, and topology compares components and holes after a 32-step inset to remove point contacts and rounding slivers. The translation fixture uses one representable Double step at 2e9 DBU and checks topology without insetting. gdstk receives the corresponding local coordinates for that fixture.",
         "",
         "## Suite G — SKY130 stream interoperability",
         "",
@@ -867,13 +882,13 @@ def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g):
         "",
         "## Three-backend stream safety",
         "",
-        "The five core tests in stream_safety_test.mbt check 50 explicit error cases and every strict prefix of the encoded INV fixture. They feed input one byte at a time and cover truncated headers and bodies, invalid record lengths and data types, misaligned REAL8, invalid UNITS and a 1,200-cell cycle. The stream decoder returns typed GdsError variants, and strict flattening detects CyclicReference.",
+        "The core tests in stream_safety_test.mbt check 50 explicit error cases and every strict prefix of the encoded INV fixture. They feed input one byte at a time and cover truncated headers and bodies, invalid record lengths and data types, misaligned REAL8, invalid UNITS and a 1,200-cell cycle. They also verify record offsets across queued split chunks and trailing tape padding. The stream decoder returns typed GdsError variants, and strict flattening detects CyclicReference.",
         "",
         "## Reproduction",
         "",
         "```bash",
         "python -m pip install -r tools/oracle/requirements.txt",
-        "python tools/oracle/oracle_runner.py --write-report",
+        "python -W error::RuntimeWarning tools/oracle/oracle_runner.py --write-report",
         "for target in wasm-gc js native; do",
         '  moon test --deny-warn --target "$target" stream_safety_test.mbt',
         "done",
@@ -898,14 +913,15 @@ def main():
         rows_c = run_suite_c(bridge)
         rows_d = run_suite_d(bridge)
         rows_e = run_suite_e(bridge)
-        rows_f = run_geometry_suite(bridge)
+        rows_f = run_geometry_checks(bridge)
         rows_g = run_pdk_suite(bridge)
     finally:
         bridge.close()
     if args.write_report:
         write_report(REPORT_MD, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g)
         print(f"Report written to {REPORT_MD.relative_to(ROOT)}")
-    print(f"ORACLE PASS: SuiteA={len(rows_a)}, SuiteB={len(rows_b)}, SuiteC={len(rows_c)}, SuiteD={len(rows_d)}, SuiteE={len(rows_e)}, SuiteF={len(rows_f)}, SuiteG={len(rows_g)}, gdstk={gdstk.__version__}")
+    geometry_count = sum(len(rows) for _, _, rows in rows_f)
+    print(f"ORACLE PASS: SuiteA={len(rows_a)}, SuiteB={len(rows_b)}, SuiteC={len(rows_c)}, SuiteD={len(rows_d)}, SuiteE={len(rows_e)}, SuiteF={geometry_count}, SuiteG={len(rows_g)}, gdstk={gdstk.__version__}")
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@
       </div>
       <div class="brand-title">
         <span class="brand-name">MoonGDSII</span>
-        <span class="brand-ver mono">v6.0</span>
+        <span class="brand-ver mono" title="MoonGDSII 引擎版本">v0.4.0</span>
       </div>
     </div>
 
@@ -192,6 +192,7 @@
         <button class="tab-btn" data-tab="binary" role="tab">二进制</button>
         <button class="tab-btn" data-tab="spice" role="tab">SPICE / LVS</button>
         <button class="tab-btn" data-tab="boolean" role="tab">布尔 / Sizing</button>
+        <button class="tab-btn" data-tab="pex" role="tab" aria-controls="tab-pex" id="tab-pex-button">PEX / SPEF</button>
       </nav>
 
       <div id="tab-stats" class="tab-panel active">
@@ -264,7 +265,7 @@
               <button id="spice-download" class="tiny-btn" disabled>下载 .spice</button>
             </div>
             <p id="spice-note" class="analysis-note" role="status"></p>
-            <pre id="spice-deck" class="spice-deck mono hidden" tabindex="0" aria-label="提取的 SPICE 网表"></pre>
+            <pre id="spice-deck" class="source-deck mono hidden" tabindex="0" aria-label="提取的 SPICE 网表"></pre>
             <button id="open-lvs-sram" class="tiny-btn hidden">打开已布线的 4×4 SRAM 并填入参考</button>
           </section>
           <section class="analysis-section">
@@ -281,8 +282,20 @@
                 <label for="lvs-schematic">参考 SPICE</label>
                 <button id="lvs-use-extracted" class="tiny-btn" disabled>填入当前提取 SPICE</button>
               </div>
+              <button id="lvs-ring-example" class="tiny-btn lvs-example" disabled
+                title="适用于 Ring Osc 顶层。修改第一级 M1 的 W 可查看 X1/M1 诊断。">载入并校验五级环振示例</button>
               <textarea id="lvs-schematic" class="analysis-input mono" rows="5" spellcheck="false"
                 placeholder=".SUBCKT …"></textarea>
+              <details id="lvs-options" class="lvs-options">
+                <summary>入口与绝对容差</summary>
+                <div class="analysis-parameters">
+                  <label for="lvs-schematic-cell">参考 .SUBCKT 入口</label>
+                  <input id="lvs-schematic-cell" class="analysis-input mono" type="text" spellcheck="false" placeholder="单入口时自动选择" />
+                  <label for="lvs-absolute-tolerance">绝对容差 (m)</label>
+                  <input id="lvs-absolute-tolerance" class="analysis-input mono" type="number" min="0" step="any" value="1e-12" required />
+                </div>
+                <p class="analysis-note">引擎默认归并并联 MOS，结果中的器件数按归并后统计。</p>
+              </details>
               <div class="analysis-actions">
                 <label for="lvs-tolerance" title="比例 0.01 表示 1%">相对容差</label>
                 <input id="lvs-tolerance" class="analysis-input mono" type="number" min="0" step="any" value="0.01" required />
@@ -338,6 +351,35 @@
             </div>
             <p id="derived-status" class="analysis-note" role="status"></p>
             <dl id="derived-metrics" class="analysis-metrics mono"></dl>
+          </section>
+        </div>
+      </div>
+
+      <div id="tab-pex" class="tab-panel" role="tabpanel" aria-labelledby="tab-pex-button">
+        <div class="scroll-area analysis-scroll">
+          <section class="analysis-section">
+            <div class="analysis-actions">
+              <h2>逐网寄生 RC <span class="pill mono">τ 降序</span></h2>
+              <button id="pex-extract" class="tiny-btn" disabled>重新提取</button>
+            </div>
+            <p id="pex-status" class="analysis-note" role="status"></p>
+            <p id="pex-warnings" class="analysis-note analysis-warning"></p>
+            <div id="pex-results" class="pex-net-scroll hidden" tabindex="0" role="region" aria-label="逐网 RC 估算">
+              <table class="rec-table pex-table mono">
+                <thead><tr><th scope="col">网络</th><th scope="col">R (Ω)</th><th scope="col">C (fF)</th><th scope="col">τ (ps)</th></tr></thead>
+                <tbody id="pex-rows"></tbody>
+              </table>
+            </div>
+          </section>
+          <section class="analysis-section">
+            <div class="analysis-actions">
+              <h2>IEEE 1481-1998 SPEF</h2>
+              <button id="spef-copy" class="tiny-btn" disabled>复制</button>
+              <button id="spef-download" class="tiny-btn" disabled>下载 .spef</button>
+            </div>
+            <p class="analysis-note">示例 CMOS 工艺近似。每网采用集总串联电阻（含过孔）和对地电容。SPEF 交换已用 OpenSTA 和 OpenTimer Parser-SPEF 验证。</p>
+            <p id="spef-copy-status" class="analysis-note" role="status"></p>
+            <pre id="spef-deck" class="source-deck mono hidden" tabindex="0" aria-label="生成的 SPEF 文本"></pre>
           </section>
         </div>
       </div>

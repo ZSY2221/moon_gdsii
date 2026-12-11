@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { applyDirectionalDrc, makeFramedPayload, MoonGdsEngine } from "./app.js";
+import {
+  applyDirectionalDrc, makeFramedPayload, MoonGdsEngine, pexTraceIds,
+  RING_LVS_CELL, RING_LVS_SCHEMATIC,
+} from "./app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.join(__dirname, "engine", "gdsii_bridge.wasm");
@@ -196,10 +199,22 @@ async function testEngine(label, exp) {
   }
   assert.equal(frontend.openLayout(s0.out).ok, true);
   assert.deepEqual(frontend.analyze(117, "NAND2_X1"), spice);
-  const clean = frontend.analyze(118, "NAND2_X1", { golden: "nand2", relative_tolerance: 0.01 });
+  const clean = frontend.compareLvs("NAND2_X1", { golden: "nand2" }, {
+    relativeTolerance: 0.01, schematicCell: "unrelated editor entry",
+  });
   assert.equal(clean.status, "Clean");
   assert.equal(clean.layout_devices, 4);
   assert.deepEqual(clean.issues, []);
+
+  // The browser netlist drops the floating Active island from this sample.
+  const nandPex = frontend.extractPex("NAND2_X1").result.report;
+  assert.equal(nandPex.net_count, 6);
+  const nandTraces = pexTraceIds(nandPex, conn0.netlist);
+  for (const net of nandPex.nets) {
+    const trace = conn0.netlist.nets[nandTraces.get(net.id)];
+    if (net.ports.length) assert.ok(trace.labels.includes(net.ports[0]));
+    else assert.equal(trace, undefined);
+  }
 
   const inv = frontend.sample(4);
   const golden = [
@@ -219,19 +234,32 @@ MN2 GND IN OUT GND NMOS W=600n L=200n
 .ENDS PAIR
 X1 OUT IN VDD GND PAIR
 .ENDS INV`;
-  assert.equal(rpc(18, { schematic: hier }, inv).status, "Clean");
+  const folded = frontend.compareLvs("INV", { schematic: hier });
+  assert.equal(folded.status, "Clean");
+  assert.equal(folded.schematic_devices, 2);
   const hierFault = rpc(18, { schematic: hier.replace("600n", "800n") }, inv);
   assert.equal(hierFault.status, "Mismatch");
   assert.equal(hierFault.issues[0].schematic_device, "X1/MN1");
   const pex = rpc(21, { cell: "INV" }, inv);
-  assert.deepEqual(pex, frontend.analyze(121, "INV"));
+  const retainedPex = frontend.extractPex("INV");
+  assert.deepEqual(pex, retainedPex.result);
+  assert.ok(Number.isFinite(retainedPex.elapsedMs) && retainedPex.elapsedMs >= 0);
   assert.equal(pex.report.cell_name, "INV");
   assert.equal(pex.report.net_count, pex.report.nets.length);
   assert.deepEqual(pex.report.nets.flatMap((net) => net.ports).sort(), ["GND", "IN", "OUT", "VDD"]);
   assert.ok(pex.report.nets[0].delay_ps > 0);
+  assert.deepEqual(pex.report.nets.map((net) => net.delay_ps),
+    pex.report.nets.map((net) => net.delay_ps).sort((a, b) => b - a));
+  for (const net of pex.report.nets) {
+    assert.ok(Math.abs(net.delay_ps - (net.series_ohm + net.via_ohm) * net.ground_cap_ff / 1000) < 1e-12);
+  }
+  assert.deepEqual(pex.report.unmodeled_layers, []);
+  assert.deepEqual(pex.report.ambiguous_ports, []);
+  assert.equal(pex.report.incomplete_diffusion, false);
   assert.ok(pex.spef.startsWith('*SPEF "IEEE 1481-1998"\n*DESIGN "INV"\n'));
   assert.equal(pex.spef.match(/^\*D_NET /gm).length, pex.report.net_count);
   assert.equal(pex.spef.match(/^\*END$/gm).length, pex.report.net_count);
+  assert.match(pex.spef, /^\*T_UNIT 1 PS\n\*C_UNIT 1 FF\n\*R_UNIT 1 OHM$/m);
   assert.match(rpc(21, { cell: "ABSENT" }, inv, 1).error, /DanglingReference/);
   const mismatch = rpc(18, { schematic: golden.replace("200n", "300n") }, inv);
   assert.equal(mismatch.status, "Mismatch");
@@ -241,6 +269,31 @@ X1 OUT IN VDD GND PAIR
   assert.ok(Math.abs(changed.expected - 3e-7) < 1e-18);
   assert.match(rpc(18, { golden: "inv", schematic: golden }, inv, 1).error, /exactly one/);
   assert.match(rpc(18, { schematic: ".SUBCKT" }, inv, 1).error, /SPICE/);
+
+  // Exercise the exact editable hierarchy and option names used in the UI.
+  assert.deepEqual(frontend.openLayout(s3.out).top_cells, [RING_LVS_CELL]);
+  assert.match(frontend.compareLvs(RING_LVS_CELL, { schematic: RING_LVS_SCHEMATIC }).error, /explicit cell/);
+  const ringLvs = (schematic, absoluteToleranceM = 1e-12) =>
+    frontend.compareLvs(RING_LVS_CELL, { schematic }, {
+      schematicCell: ` ${RING_LVS_CELL} `, relativeTolerance: 0, absoluteToleranceM,
+    });
+  const ringClean = ringLvs(RING_LVS_SCHEMATIC);
+  assert.equal(ringClean.schematic_cell, RING_LVS_CELL);
+  assert.equal(ringClean.status, "Clean");
+  assert.equal(ringClean.schematic_devices, 10);
+  const badWidth = RING_LVS_SCHEMATIC.replace("W=1u", "W=1.8u");
+  const ringFault = ringLvs(badWidth);
+  assert.equal(ringFault.status, "Mismatch");
+  assert.deepEqual(ringFault.issues.map(({ kind, parameter, schematic_device }) =>
+    [kind, parameter, schematic_device]), [["Dimension", "W", "X1/M1"]]);
+  assert.equal(ringLvs(badWidth, 1e-6).status, "Clean");
+  const badConnection = ringLvs(RING_LVS_SCHEMATIC.replace("X1 OSC_OUT N1", "X1 OSC_OUT BREAK"));
+  assert.equal(badConnection.status, "Mismatch");
+  assert.ok(badConnection.issues.some((issue) => issue.kind === "Topology"));
+  const ringPex = frontend.extractPex(RING_LVS_CELL).result.report;
+  assert.equal(ringPex.net_count, 7);
+  assert.equal(pexTraceIds(ringPex, conn3.netlist).size, 7);
+  assert.equal(frontend.extractPex("INV_STAGE").result.report.cell_name, "INV_STAGE");
 
   // The UI uses the electrically routed fixture for SRAM LVS, and keeps the
   // original 189-polygon hierarchy demo as its own sample.
@@ -323,6 +376,7 @@ X1 OUT IN VDD GND PAIR
   const unsupported = frontend.analyze(120, "DEFECTIVE_TOP", { axis: "x" });
   assert.match(unsupported.error, /DanglingReference/);
   assert.deepEqual(applyDirectionalDrc(drc2.drc, unsupported), drc2.drc);
+  assert.match(frontend.extractPex("DEFECTIVE_TOP").result.error, /DanglingReference/);
 
   const rotated = frontend.call(3, enc.encode(JSON.stringify({
     name: "ROTATED_DIFFUSION",
@@ -350,9 +404,13 @@ X1 OUT IN VDD GND PAIR
   assert.ok(skyFlat.ok && skyFlat.polygons.length > 0);
   assert.equal(frontend.analyze(117, skyLib.top_cells[0]).ok, false);
   assert.equal(frontend.analyze(119, skyLib.top_cells[0], { op: "OR", a_layer: [67, 20], b_layer: [68, 20] }).ok, true);
+  const skyPex = frontend.extractPex(skyLib.top_cells[0]).result;
+  assert.equal(skyPex.ok, true);
+  assert.equal(skyPex.report.net_count, 0);
+  assert.equal(skyPex.spef, null);
 
   console.log(
-    `[smoke_test] ${label}: ALL PASS (presets, exports, SPICE/LVS, Boolean/Sizing, directional DRC, isolated nets, PEX/SPEF)`
+    `[smoke_test] ${label}: ALL PASS (presets, exports, SPICE, hierarchical LVS, Boolean/Sizing, directional DRC, PEX/SPEF)`
   );
 }
 

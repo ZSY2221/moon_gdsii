@@ -14,6 +14,25 @@ const LAYER_META = {
 
 const SKY130_SAMPLE = 6;
 const ROUTED_SRAM_SAMPLE = 5;
+export const RING_LVS_CELL = "RING_OSC_5_TOP";
+export const RING_LVS_SCHEMATIC = `* Edit the first W to flag X1/M1.
+.SUBCKT INV_FIRST IN OUT VDD GND
+M1 OUT IN GND GND NMOS W=1u L=0.2u
+M2 OUT IN VDD VDD PMOS W=1.2u L=0.2u
+.ENDS INV_FIRST
+.SUBCKT INV IN OUT VDD GND
+M1 OUT IN GND GND NMOS W=1u L=0.2u
+M2 OUT IN VDD VDD PMOS W=1.2u L=0.2u
+.ENDS INV
+.SUBCKT ${RING_LVS_CELL} VDD GND OSC_OUT
+X1 OSC_OUT N1 VDD GND INV_FIRST
+X2 N1 N2 VDD GND INV
+X3 N2 N3 VDD GND INV
+X4 N3 N4 VDD GND INV
+X5 N4 OSC_OUT VDD GND INV
+.ENDS ${RING_LVS_CELL}
+`;
+
 // SKY130 GDS layer and purpose pairs. Markers and pin boxes use outlines.
 const SKY130_LAYERS = {
   "236:0": { name: "Cell boundary", dark: "#94A3B8", light: "#64748B", z: 0.05, outline: true },
@@ -162,6 +181,21 @@ export class MoonGdsEngine {
       return { ok: false, error: error.message || String(error) };
     }
   }
+
+  compareLvs(cell, reference, { schematicCell, relativeTolerance, absoluteToleranceM } = {}) {
+    return this.analyze(118, cell, {
+      ...reference,
+      schematic_cell: "schematic" in reference ? schematicCell?.trim() || undefined : undefined,
+      relative_tolerance: relativeTolerance,
+      absolute_tolerance_m: absoluteToleranceM,
+    });
+  }
+
+  extractPex(cell) {
+    const start = performance.now();
+    const result = this.analyze(121, cell);
+    return { result, elapsedMs: performance.now() - start };
+  }
 }
 
 const NO_INPUT = new Uint8Array(0);
@@ -197,6 +231,7 @@ const state = {
   drcFocus: null, // { bbox, ruleName, loc, msg }
   rightTab: "stats",
   spice: null,
+  pex: null,
   hoveredSpiceGate: null,
   selectedSpiceGate: null,
   derived: null,
@@ -274,11 +309,24 @@ const els = typeof document === "undefined" ? null : {
   lvsGolden: document.getElementById("lvs-golden"),
   lvsCompareGolden: document.getElementById("lvs-compare-golden"),
   lvsUseExtracted: document.getElementById("lvs-use-extracted"),
+  lvsRingExample: document.getElementById("lvs-ring-example"),
   lvsSchematic: document.getElementById("lvs-schematic"),
+  lvsOptions: document.getElementById("lvs-options"),
+  lvsSchematicCell: document.getElementById("lvs-schematic-cell"),
+  lvsAbsoluteTolerance: document.getElementById("lvs-absolute-tolerance"),
   lvsTolerance: document.getElementById("lvs-tolerance"),
   lvsRun: document.getElementById("lvs-run"),
   lvsStatus: document.getElementById("lvs-status"),
   lvsIssues: document.getElementById("lvs-issues"),
+  pexExtract: document.getElementById("pex-extract"),
+  pexStatus: document.getElementById("pex-status"),
+  pexWarnings: document.getElementById("pex-warnings"),
+  pexResults: document.getElementById("pex-results"),
+  pexRows: document.getElementById("pex-rows"),
+  spefDeck: document.getElementById("spef-deck"),
+  spefCopy: document.getElementById("spef-copy"),
+  spefDownload: document.getElementById("spef-download"),
+  spefCopyStatus: document.getElementById("spef-copy-status"),
   derivedForm: document.getElementById("derived-form"),
   derivedControls: document.getElementById("derived-controls"),
   derivedA: document.getElementById("derived-a"),
@@ -627,6 +675,7 @@ function setTracedNet(netId) {
     els.tracePill.classList.remove("hidden");
   }
   renderNetsAndMos();
+  updatePexTraceSelection();
   scheduleRender();
 }
 
@@ -1910,8 +1959,8 @@ function hasDemoCmosLayers() {
   return [2, 3].every((layer) => polys.some((p) => p.layer === layer && p.datatype === 0));
 }
 
-function compactNumber(value) {
-  return Number(value.toPrecision(8)).toString();
+function compactNumber(value, digits = 8) {
+  return Number(value.toPrecision(digits)).toString();
 }
 
 function renderSpicePanel() {
@@ -1925,6 +1974,7 @@ function renderSpicePanel() {
   els.openLvsSram.classList.toggle("hidden", !legacySram);
   els.spiceCopy.disabled = els.spiceDownload.disabled = els.lvsUseExtracted.disabled = !extracted;
   els.lvsControls.disabled = !supported || legacySram;
+  els.lvsRingExample.disabled = cell?.name !== RING_LVS_CELL;
   els.spiceDeck.classList.toggle("hidden", !extracted);
   els.spiceDevices.classList.toggle("hidden", !extracted);
   els.spiceDeck.textContent = extracted?.spice ?? "";
@@ -1981,43 +2031,50 @@ function previewSpiceGate(gate) {
 function useExtractedSpice() {
   if (!state.spice?.ok) return;
   els.lvsSchematic.value = state.spice.spice;
+  els.lvsSchematicCell.value = "";
   renderLvsResult(null);
 }
 
-async function copySpice() {
-  const extracted = state.spice;
-  if (!extracted?.ok) return;
+async function copyDeck(deck, note, label) {
+  const text = deck.textContent;
+  if (!text) return;
   let copied = false;
   try {
-    await navigator.clipboard.writeText(extracted.spice);
+    await navigator.clipboard.writeText(text);
     copied = true;
   } catch {
-    if (state.spice !== extracted) return;
+    if (deck.textContent !== text) return;
     try {
       const selection = window.getSelection();
-      selection.selectAllChildren(els.spiceDeck);
+      selection.selectAllChildren(deck);
       copied = document.execCommand("copy");
       if (copied) selection.removeAllRanges();
     } catch {
       // The deck remains selectable when clipboard access is unavailable.
     }
   }
-  if (state.spice === extracted) {
-    els.spiceNote.textContent = copied ? "已复制 SPICE 网表。" : "请选中网表并使用系统复制。";
+  if (deck.textContent === text) {
+    note.textContent = copied ? `已复制 ${label}。` : `请选中 ${label} 并使用系统复制。`;
   }
 }
 
-function runLvs(options) {
+function runLvs(reference) {
   if (els.lvsControls.disabled || !els.lvsTolerance.reportValidity()) return;
-  if ("schematic" in options && !options.schematic.trim()) {
+  if (!els.lvsAbsoluteTolerance.validity.valid) {
+    els.lvsOptions.open = true;
+    els.lvsAbsoluteTolerance.reportValidity();
+    return;
+  }
+  if ("schematic" in reference && !reference.schematic.trim()) {
     renderLvsResult({ ok: false, error: "请填入参考 SPICE 网表。" });
     els.lvsSchematic.focus();
     return;
   }
   const cell = state.lib.cells[state.selectedCellIdx];
-  renderLvsResult(state.engine.analyze(118, cell.name, {
-    ...options,
-    relative_tolerance: els.lvsTolerance.valueAsNumber,
+  renderLvsResult(state.engine.compareLvs(cell.name, reference, {
+    schematicCell: els.lvsSchematicCell.value,
+    relativeTolerance: els.lvsTolerance.valueAsNumber,
+    absoluteToleranceM: els.lvsAbsoluteTolerance.valueAsNumber,
   }));
 }
 
@@ -2042,14 +2099,144 @@ function renderLvsResult(report) {
       textElement("div", "issue-tag", [issue.kind, issue.parameter].filter(Boolean).join(" · ")),
       textElement("div", "issue-msg", issue.message),
     );
-    if (devices) card.appendChild(textElement("div", "issue-loc mono", devices));
+    if (devices) card.appendChild(textElement("div", "lvs-device-path mono", devices));
     if (issue.measured != null || issue.expected != null) {
-      const display = (value) => value == null ? "—" : `${compactNumber(value)} m`;
+      const unit = issue.parameter === "W" || issue.parameter === "L" ? " m" : "";
+      const display = (value) => value == null ? "—" : `${compactNumber(value)}${unit}`;
       card.appendChild(textElement("div", "issue-loc mono",
         `Measured ${display(issue.measured)} / Expected ${display(issue.expected)}`));
     }
     els.lvsIssues.appendChild(card);
   }
+}
+
+// PEX retains floating diffusion that the canvas netlist omits.
+export function pexTraceIds(report, netlist) {
+  const traces = new Map();
+  if (!netlist || report.cell_name !== netlist.cell_name) return traces;
+  if (report.net_count === netlist.net_count) {
+    for (const net of report.nets) {
+      if (netlist.nets[net.id]?.poly_indices.length) traces.set(net.id, net.id);
+    }
+    return traces;
+  }
+
+  // When IDs can shift, match unique top-level labels or a unique layer/via signature.
+  const register = (map, key, id) => map.set(key, map.has(key) ? null : id);
+  const signature = (layers, vias) => `${layers.map(([l, d]) => layerKey(l, d)).join(",")}|${vias}`;
+  const byPort = new Map();
+  const byStack = new Map();
+  for (const net of netlist.nets) {
+    for (const label of net.labels) register(byPort, label, net.id);
+    register(byStack, signature(net.layers, net.via_count), net.id);
+  }
+  const uniqueStacks = new Map();
+  const signatures = report.nets.map((net) => {
+    const key = signature(net.layers.map((l) => [l.layer, l.datatype]),
+      net.layers.reduce((total, layer) => total + layer.via_count, 0));
+    register(uniqueStacks, key, net.id);
+    return key;
+  });
+  report.nets.forEach((net, index) => {
+    const ports = new Set(net.ports.map((port) => byPort.get(port)).filter((id) => id != null));
+    const stack = signatures[index];
+    let id = null;
+    if (ports.size === 1) [id] = ports;
+    else if (!ports.size && uniqueStacks.get(stack) === net.id) id = byStack.get(stack);
+    if (id != null && netlist.nets[id]?.poly_indices.length) traces.set(net.id, id);
+  });
+  return traces;
+}
+
+function canExtractPex() {
+  return Boolean(state.lib?.cells[state.selectedCellIdx]) && state.sampleIndex !== SKY130_SAMPLE;
+}
+
+function extractSelectedPex() {
+  if (canExtractPex()) {
+    const cell = state.lib.cells[state.selectedCellIdx];
+    state.pex = state.engine.extractPex(cell.name);
+  }
+  renderPexPanel();
+}
+
+function renderPexPanel() {
+  const run = state.pex;
+  const report = run?.result.ok ? run.result.report : null;
+  const spef = run?.result.spef ?? "";
+  els.pexExtract.disabled = !canExtractPex();
+  els.pexExtract.textContent = run ? "重新提取" : "提取";
+  els.pexStatus.classList.toggle("analysis-warning", run?.result.ok === false);
+  els.pexWarnings.textContent = "";
+  els.spefCopyStatus.textContent = "";
+  els.spefDeck.textContent = spef;
+  els.spefDeck.classList.toggle("hidden", !spef);
+  els.spefCopy.disabled = els.spefDownload.disabled = !spef;
+  els.pexResults.classList.toggle("hidden", !report?.net_count);
+  els.pexRows.replaceChildren();
+
+  if (!run) {
+    if (state.sampleIndex === SKY130_SAMPLE) {
+      els.pexStatus.textContent = "PEX 支持示例 CMOS 工艺堆叠。SKY130 样例可用于版图与几何检查。";
+    } else {
+      els.pexStatus.textContent = canExtractPex() ? "等待提取当前单元。" : "等待打开版图并选择单元。";
+    }
+    return;
+  }
+  const timing = `引擎 ${run.elapsedMs.toFixed(2)} ms`;
+  if (!report) {
+    els.pexStatus.textContent = `当前单元无法提取 PEX · ${run.result.error} · ${timing}`;
+    return;
+  }
+  els.pexStatus.textContent = report.net_count
+    ? `${report.cell_name} · ${report.net_count} 网 · ${timing}`
+    : `${report.cell_name} · 示例 CMOS 堆叠中无可提取网络 · ${timing}`;
+  const notes = [];
+  if (report.unmodeled_layers.length) {
+    notes.push(`缺少寄生参数的图层 ${report.unmodeled_layers.map(([l, d]) => layerKey(l, d)).join(", ")}`);
+  }
+  if (report.ambiguous_ports.length) notes.push(`未导出的歧义端口 ${report.ambiguous_ports.join(", ")}`);
+  if (report.incomplete_diffusion) notes.push("扩散提取不完整");
+  if (report.approximate_geometry) notes.push("部分几何使用近似值");
+  els.pexWarnings.textContent = notes.join(" · ");
+
+  const traces = pexTraceIds(report, state.netlist);
+  const maxDelay = report.nets[0]?.delay_ps || 1;
+  const rows = document.createDocumentFragment();
+  for (const net of report.nets) {
+    const row = document.createElement("tr");
+    const name = textElement("th", "pex-net-name", "");
+    name.scope = "row";
+    const traceId = traces.get(net.id);
+    if (traceId != null) {
+      const button = textElement("button", "pex-net-link mono", net.name);
+      button.dataset.traceId = traceId;
+      button.setAttribute("aria-pressed", "false");
+      button.title = "在画布高亮网络";
+      row.className = "pex-traceable";
+      name.appendChild(button);
+    } else {
+      name.textContent = net.name;
+      name.title = "画布无可确定的对应网络";
+    }
+    const tau = textElement("td", "pex-delay", compactNumber(net.delay_ps, 5));
+    const bar = textElement("span", "pex-delay-bar", "");
+    bar.style.width = `${100 * (net.delay_ps / maxDelay)}%`;
+    bar.setAttribute("aria-hidden", "true");
+    tau.appendChild(bar);
+    row.append(name, textElement("td", "", compactNumber(net.series_ohm + net.via_ohm, 5)),
+      textElement("td", "", compactNumber(net.ground_cap_ff, 5)), tau);
+    rows.appendChild(row);
+  }
+  els.pexRows.appendChild(rows);
+  updatePexTraceSelection();
+}
+
+function updatePexTraceSelection() {
+  const previous = els.pexRows.querySelector('[aria-pressed="true"]');
+  previous?.setAttribute("aria-pressed", "false");
+  const current = els.pexRows.querySelector(`[data-trace-id="${state.tracedNetId}"]`);
+  current?.setAttribute("aria-pressed", "true");
 }
 
 function populateDerivedLayers() {
@@ -2214,9 +2401,11 @@ function resetViewport() {
   state.cmpLayer = null;
   state.baseDrc = state.drc = state.extensionReview = null;
   state.spice = null;
+  state.pex = null;
   state.hoveredSpiceGate = state.selectedSpiceGate = null;
   state.derived = null;
   els.lvsSchematic.value = "";
+  els.lvsSchematicCell.value = "";
   renderLvsResult(null);
   state.netlist = null;
   state.mos = null;
@@ -2238,6 +2427,8 @@ function renderCurrentLayout() {
   renderNetsAndMos();
   renderAuditAndDrc();
   renderSpicePanel();
+  if (state.rightTab === "pex") extractSelectedPex();
+  else renderPexPanel();
   populateDerivedLayers();
   renderDerivedResult();
   els.processSource.classList.toggle("hidden", state.sampleIndex !== SKY130_SAMPLE);
@@ -2409,6 +2600,9 @@ function switchEngine(kind) {
       state.engine = next;
       showOperationStatus();
       updateTiming(start);
+      state.pex = null;
+      if (state.rightTab === "pex") extractSelectedPex();
+      else renderPexPanel();
     } finally {
       els.engineSelect.value = state.engine.kind;
     }
@@ -2450,6 +2644,10 @@ function setRightTab(tab) {
   });
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
   if (tab === "spice") renderSpicePanel();
+  if (tab === "pex" && !state.pex && canExtractPex()) {
+    if (state.busy) extractSelectedPex();
+    else void runBusy("正在提取寄生 RC", extractSelectedPex);
+  }
   state.hoveredSpiceGate = null;
   scheduleRender();
 }
@@ -2499,7 +2697,7 @@ function wireEvents() {
     if (state.flatData?.polygons.length) analyzeDirectionalDrc();
     clearDrcHighlight();
   });
-  els.spiceCopy.addEventListener("click", copySpice);
+  els.spiceCopy.addEventListener("click", () => void copyDeck(els.spiceDeck, els.spiceNote, "SPICE 网表"));
   els.spiceDownload.addEventListener("click", () => {
     if (!state.spice?.ok) return;
     const blob = new Blob([state.spice.spice], { type: "text/plain;charset=utf-8" });
@@ -2513,15 +2711,35 @@ function wireEvents() {
     }
   }));
   els.lvsUseExtracted.addEventListener("click", useExtractedSpice);
+  els.lvsRingExample.addEventListener("click", () => void runBusy("正在校验环振层次网表", () => {
+    els.lvsSchematic.value = RING_LVS_SCHEMATIC;
+    els.lvsSchematicCell.value = RING_LVS_CELL;
+    runLvs({ schematic: RING_LVS_SCHEMATIC });
+  }));
   els.lvsCompareGolden.addEventListener("click", () => void runBusy("正在运行 LVS", () => {
     runLvs({ golden: els.lvsGolden.value });
   }));
   els.lvsRun.addEventListener("click", () => void runBusy("正在运行 LVS", () => {
     runLvs({ schematic: els.lvsSchematic.value });
   }));
-  for (const input of [els.lvsGolden, els.lvsSchematic, els.lvsTolerance]) {
+  for (const input of [els.lvsGolden, els.lvsSchematic, els.lvsTolerance, els.lvsSchematicCell, els.lvsAbsoluteTolerance]) {
     input.addEventListener("input", () => renderLvsResult(null));
   }
+  els.pexExtract.addEventListener("click", () => void runBusy("正在提取寄生 RC", extractSelectedPex));
+  els.pexRows.addEventListener("click", (event) => {
+    const trace = event.target.closest("tr")?.querySelector("[data-trace-id]");
+    if (!trace) return;
+    const id = Number(trace.dataset.traceId);
+    setTracedNet(state.tracedNetId === id ? -1 : id);
+    els.dockRight.classList.remove("open");
+  });
+  els.spefCopy.addEventListener("click", () => void copyDeck(els.spefDeck, els.spefCopyStatus, "SPEF"));
+  els.spefDownload.addEventListener("click", () => {
+    const result = state.pex?.result;
+    if (!result?.spef) return;
+    const blob = new Blob([result.spef], { type: "text/plain;charset=utf-8" });
+    triggerDownload(blob, `${result.report.cell_name}.spef`);
+  });
   els.derivedOp.addEventListener("change", syncDerivedControls);
   els.derivedDistanceRange.addEventListener("input", () => {
     els.derivedDistance.value = els.derivedDistanceRange.value;

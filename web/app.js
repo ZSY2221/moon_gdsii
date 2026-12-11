@@ -12,6 +12,32 @@ const LAYER_META = {
   9: { name: "Metal 2", dark: "#F59E0B", light: "#B45309", hatch: "diag2", z: 1.44, h: 0.20 },
 };
 
+const SKY130_SAMPLE = 6;
+const ROUTED_SRAM_SAMPLE = 5;
+// SKY130 GDS layer and purpose pairs. Markers and pin boxes use outlines.
+const SKY130_LAYERS = {
+  "236:0": { name: "Cell boundary", dark: "#94A3B8", light: "#64748B", z: 0.05, outline: true },
+  "81:4": { name: "Standard cell ID", dark: "#687790", light: "#64748B", z: 0.06, outline: true },
+  "64:20": LAYER_META[1],
+  "64:16": { ...LAYER_META[1], name: "N-Well pin", outline: true },
+  "122:16": { name: "P-Well pin", dark: "#A78BFA", light: "#7C3AED", z: 0.09, outline: true },
+  "65:20": LAYER_META[2],
+  "65:44": { ...LAYER_META[2], name: "Tap", hatch: "diag2" },
+  "93:44": LAYER_META[4],
+  "94:20": LAYER_META[5],
+  "78:44": { ...LAYER_META[5], name: "High-Vt PMOS", dark: "#E879A9", light: "#BE185D", outline: true },
+  "95:20": { ...LAYER_META[3], name: "Nitride poly cut", dark: "#FDBA74", light: "#C2410C", outline: true },
+  "66:20": LAYER_META[3],
+  "66:44": { ...LAYER_META[6], name: "Licon", h: 0.20 },
+  "67:20": { name: "Local interconnect", dark: "#C084FC", light: "#7E22CE", hatch: "diag2", z: 0.80, h: 0.10 },
+  "67:16": { name: "LI pin", dark: "#E9C4FF", light: "#7E22CE", z: 0.81, outline: true },
+  "67:44": { ...LAYER_META[6], name: "Mcon", dark: "#FB923C", light: "#EA580C", z: 0.90, h: 0.16 },
+  "68:20": { ...LAYER_META[7], z: 1.06 },
+  "68:16": { ...LAYER_META[7], name: "Metal 1 pin", dark: "#9BE2FF", z: 1.07, outline: true },
+  "68:44": { ...LAYER_META[8], z: 1.22 },
+  "69:20": LAYER_META[9],
+};
+
 const FALLBACK_COLORS = [
   "#38BDF8", "#34D399", "#F87171", "#FBBF24", "#2DD4BF", "#E879F9",
 ];
@@ -32,6 +58,11 @@ const PRESETS_25D = {
 
 function getLayerMeta(layer, datatype) {
   const theme = state.theme;
+  if (state.sampleIndex === SKY130_SAMPLE) {
+    const sky = SKY130_LAYERS[layerKey(layer, datatype)]
+      ?? SKY130_LAYERS[layerKey(layer, 20)];
+    if (sky) return { hatch: "diag", h: 0.02, ...sky, color: theme === "light" ? sky.light : sky.dark };
+  }
   const known = LAYER_META[layer];
   if (known) {
     const color = theme === "light" ? known.light : known.dark;
@@ -63,27 +94,35 @@ function hexToRgba(hex, alpha) {
   return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
 }
 
-class MoonGdsEngine {
+export class MoonGdsEngine {
+  static wasmModule = null;
+
   constructor(exportsObj, kind) {
     this.exp = exportsObj;
     this.kind = kind;
     this.decoder = new TextDecoder();
-    this.encoder = new TextEncoder();
   }
 
-  static async load() {
-    try {
-      const resp = await fetch("./engine/gdsii_bridge.wasm");
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const bytes = await resp.arrayBuffer();
-      const { instance } = await WebAssembly.instantiate(bytes, {});
-      const eng = new MoonGdsEngine(instance.exports, "wasm-gc");
-      const probe = eng.call(4, new Uint8Array(0), 3, -1, 0);
-      if (probe.status !== 0) throw new Error("Wasm-GC smoke probe failed");
-      return eng;
-    } catch {
+  static async load(kind = "auto") {
+    if (kind === "js") {
       const jsMod = await import("./engine/gdsii_bridge.js");
       return new MoonGdsEngine(jsMod, "js");
+    }
+    try {
+      let module = MoonGdsEngine.wasmModule;
+      if (!module) {
+        const resp = await fetch("./engine/gdsii_bridge.wasm");
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        module = await WebAssembly.compile(await resp.arrayBuffer());
+      }
+      const instance = await WebAssembly.instantiate(module, {});
+      const eng = new MoonGdsEngine(instance.exports, "wasm-gc");
+      eng.sample(3);
+      MoonGdsEngine.wasmModule = module;
+      return eng;
+    } catch (error) {
+      if (kind === "wasm-gc") throw error;
+      return MoonGdsEngine.load("js");
     }
   }
 
@@ -105,12 +144,32 @@ class MoonGdsEngine {
     const res = this.call(cmd, inBytes, arg0, arg1, arg2);
     return JSON.parse(this.decoder.decode(res.out));
   }
+
+  sample(index) {
+    const result = this.call(4, NO_INPUT, index);
+    if (result.status !== 0) throw new Error(this.decoder.decode(result.out));
+    return result.out;
+  }
+
+  openLayout(bytes) {
+    return this.callJson(14, bytes, 5);
+  }
+
+  analyze(cmd, cell, options = {}) {
+    try {
+      return this.callJson(cmd, makeFramedPayload({ ...options, cell }));
+    } catch (error) {
+      return { ok: false, error: error.message || String(error) };
+    }
+  }
 }
 
 const NO_INPUT = new Uint8Array(0);
 
 const state = {
   engine: null,
+  inputBytes: null,
+  sampleIndex: null,
   theme: "dark",
   inputSize: 0,
   busy: false,
@@ -131,8 +190,16 @@ const state = {
   tracedNetId: -1,
   tracedPolySet: new Set(),
   showMosOverlay: false,
+  baseDrc: null,
   drc: null,
+  drcAxis: "both",
+  extensionReview: null,
   drcFocus: null, // { bbox, ruleName, loc, msg }
+  rightTab: "stats",
+  spice: null,
+  hoveredSpiceGate: null,
+  selectedSpiceGate: null,
+  derived: null,
   recordsPage: { offset: 0, limit: 64, total_records: 0, byte_length: 0, units_real8: null, records: [] },
   hiddenLayers: new Set(),
   activeLayerKey: null,
@@ -158,9 +225,11 @@ const state = {
   lastTimingMs: 0,
 };
 
-const els = {
+const els = typeof document === "undefined" ? null : {
   root: document.documentElement,
   badge: document.getElementById("engine-badge"),
+  engineSelect: document.getElementById("engine-select"),
+  processSource: document.getElementById("process-source"),
   canvas: document.getElementById("layout-canvas"),
   dropZone: document.getElementById("drop-zone"),
   dropOverlay: document.getElementById("drop-overlay"),
@@ -188,8 +257,42 @@ const els = {
   mosList: document.getElementById("mos-list"),
   btnToggleMosPanel: document.getElementById("btn-toggle-mos-panel"),
   drcBanner: document.getElementById("drc-banner"),
+  drcAxis: document.getElementById("drc-axis"),
+  isolatedNets: document.getElementById("isolated-nets"),
+  diffusionStatus: document.getElementById("diffusion-status"),
   issuesList: document.getElementById("issues-list"),
   tabDrcBadge: document.getElementById("tab-drc-badge"),
+  spiceNote: document.getElementById("spice-note"),
+  spiceDeck: document.getElementById("spice-deck"),
+  spiceCopy: document.getElementById("spice-copy"),
+  spiceDownload: document.getElementById("spice-download"),
+  spiceDevices: document.getElementById("spice-devices"),
+  spiceDeviceCount: document.getElementById("spice-device-count"),
+  spiceDeviceRows: document.getElementById("spice-device-rows"),
+  openLvsSram: document.getElementById("open-lvs-sram"),
+  lvsControls: document.getElementById("lvs-controls"),
+  lvsGolden: document.getElementById("lvs-golden"),
+  lvsCompareGolden: document.getElementById("lvs-compare-golden"),
+  lvsUseExtracted: document.getElementById("lvs-use-extracted"),
+  lvsSchematic: document.getElementById("lvs-schematic"),
+  lvsTolerance: document.getElementById("lvs-tolerance"),
+  lvsRun: document.getElementById("lvs-run"),
+  lvsStatus: document.getElementById("lvs-status"),
+  lvsIssues: document.getElementById("lvs-issues"),
+  derivedForm: document.getElementById("derived-form"),
+  derivedControls: document.getElementById("derived-controls"),
+  derivedA: document.getElementById("derived-a"),
+  derivedB: document.getElementById("derived-b"),
+  derivedBLabel: document.getElementById("derived-b-label"),
+  derivedOp: document.getElementById("derived-op"),
+  derivedOffset: document.getElementById("derived-offset"),
+  derivedDistance: document.getElementById("derived-distance"),
+  derivedDistanceRange: document.getElementById("derived-distance-range"),
+  derivedMiter: document.getElementById("derived-miter"),
+  derivedVisible: document.getElementById("derived-visible"),
+  derivedClear: document.getElementById("derived-clear"),
+  derivedStatus: document.getElementById("derived-status"),
+  derivedMetrics: document.getElementById("derived-metrics"),
   drcFloatBar: document.getElementById("drc-float-bar"),
   drcFloatTag: document.getElementById("drc-float-tag"),
   drcFloatMsg: document.getElementById("drc-float-msg"),
@@ -264,7 +367,7 @@ function getStippleCanvas(color, hatch, alpha) {
 
 function getCanvasPattern(ctx, layer, datatype) {
   const meta = getLayerMeta(layer, datatype);
-  const cacheKey = `${state.theme}|${layer}|${meta.hatch}|${state.fillAlpha.toFixed(2)}`;
+  const cacheKey = `${meta.color}|${meta.hatch}|${state.fillAlpha.toFixed(2)}`;
   if (!state.patternCache.has(cacheKey)) {
     const sc = getStippleCanvas(meta.color, meta.hatch, state.fillAlpha);
     state.patternCache.set(cacheKey, ctx.createPattern(sc, "repeat"));
@@ -331,7 +434,15 @@ function formatPhysical(dbuVal) {
 }
 
 function fitToView(animate = false) {
-  const bb = computeVisibleBBox();
+  let bb = computeVisibleBBox();
+  const derived = state.derived;
+  if (state.viewMode === "2d" && derived?.visible && derived.result.bbox) {
+    const mask = derived.result.bbox;
+    bb = bb ? {
+      min_x: Math.min(bb.min_x, mask.min_x), min_y: Math.min(bb.min_y, mask.min_y),
+      max_x: Math.max(bb.max_x, mask.max_x), max_y: Math.max(bb.max_y, mask.max_y),
+    } : mask;
+  }
   const rect = els.canvas.getBoundingClientRect();
   const w = Math.max(100, rect.width);
   const h = Math.max(100, rect.height);
@@ -630,12 +741,48 @@ function drawGrid2D(ctx, w, h) {
 
 function drawPolygonPath2D(ctx, pts, w, h) {
   ctx.beginPath();
+  appendRing2D(ctx, pts, w, h);
+}
+
+function appendRing2D(ctx, pts, w, h) {
   for (let i = 0; i < pts.length; i++) {
     const [sx, sy] = worldToScreen(pts[i][0], pts[i][1], w, h);
     if (i === 0) ctx.moveTo(sx, sy);
     else ctx.lineTo(sx, sy);
   }
   ctx.closePath();
+}
+
+function drawVerificationOverlays(ctx, w, h) {
+  if (state.viewMode !== "2d") return;
+  const derived = state.derived;
+  if (derived?.visible) {
+    ctx.save();
+    const color = state.theme === "light" ? "#536C0C" : "#D9F76E";
+    ctx.fillStyle = hexToRgba(color, 0.27);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.7;
+    for (const { outer, holes } of derived.result.regions) {
+      ctx.beginPath();
+      appendRing2D(ctx, outer, w, h);
+      for (const hole of holes) appendRing2D(ctx, hole, w, h);
+      ctx.fill("evenodd");
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  const gate = state.hoveredSpiceGate ?? state.selectedSpiceGate;
+  if (state.rightTab === "spice" && gate?.points.length >= 3) {
+    ctx.save();
+    drawPolygonPath2D(ctx, gate.points, w, h);
+    const color = state.theme === "light" ? "#86198F" : "#F0ABFC";
+    ctx.fillStyle = hexToRgba(color, 0.62);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.6;
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
 }
 
 function cmpTileHeat(ratio) {
@@ -692,7 +839,7 @@ function draw2DOrCmp(ctx, w, h) {
     const { pat, meta } = getCanvasPattern(ctx, p.layer, p.datatype);
     drawPolygonPath2D(ctx, p.points, w, h);
     ctx.fillStyle = pat || hexToRgba(meta.color, state.fillAlpha);
-    ctx.fill();
+    if (!meta.outline) ctx.fill();
     ctx.strokeStyle = meta.color;
     ctx.lineWidth = idx === state.selectedPolyIdx ? 2.2 : 1.05;
     ctx.stroke();
@@ -750,6 +897,8 @@ function draw2DOrCmp(ctx, w, h) {
     }
     ctx.restore();
   }
+
+  drawVerificationOverlays(ctx, w, h);
 
   // Hierarchy instance bounding boxes when Flattened overlay is toggled off
   if (!state.flattenOn && state.lib?.cells[state.selectedCellIdx]) {
@@ -1039,6 +1188,7 @@ function draw25DStack(ctx, w, h) {
       isSubstrate: false,
       inTrace,
       layer: p.layer,
+      outline: meta.outline,
       zOrder: meta.z + (inTrace ? 0.002 : 0),
       alpha: tracing ? (inTrace ? 1.0 : 0.14) : 1.0,
     });
@@ -1083,7 +1233,7 @@ function draw25DStack(ctx, w, h) {
     ctx.save();
     ctx.globalAlpha = it.alpha;
 
-    if (Math.abs(top[0].y - bot[0].y) > 1.2) {
+    if (!it.outline && Math.abs(top[0].y - bot[0].y) > 1.2) {
       const walls = [];
       for (let i = 0; i + 1 < pts.length; i++) {
         walls.push({ i, wd: 0.5 * (top[i].depth + top[i + 1].depth) });
@@ -1117,7 +1267,7 @@ function draw25DStack(ctx, w, h) {
     }
     ctx.closePath();
     ctx.fillStyle = it.topFill;
-    ctx.fill();
+    if (!it.outline) ctx.fill();
     ctx.strokeStyle = it.color;
     ctx.lineWidth = it.inTrace ? 2.0 : 1.05;
     ctx.stroke();
@@ -1596,6 +1746,7 @@ function renderAuditAndDrc() {
   const approximate = drc.approximate_rules ?? [];
   const empty = state.lib && !state.flatData?.polygons.length && !errors.length;
   const clean = state.lib && !empty && drc.rules_applied > 0 && !totalIssues && !errors.length && !approximate.length;
+  renderConnectivityReview();
 
   els.tabDrcBadge.textContent = `${totalIssues + errors.length + approximate.length}`;
   els.tabDrcBadge.className = "tab-badge mono" + (totalIssues || errors.length || approximate.length ? " has-issues" : "");
@@ -1695,6 +1846,286 @@ function renderAuditAndDrc() {
   }
 }
 
+function renderConnectivityReview() {
+  const review = state.extensionReview;
+  els.drcAxis.disabled = !state.flatData?.polygons.length;
+  els.isolatedNets.replaceChildren();
+  const incomplete = review?.ok ? review.incomplete_diffusion : state.netlist?.incomplete_diffusion;
+  els.diffusionStatus.classList.toggle("analysis-warning", Boolean(incomplete));
+  els.diffusionStatus.textContent = incomplete
+    ? "部分扩散区未能提取，连接关系可能不完整。"
+    : incomplete === false ? "未发现扩散提取不完整。" : "等待连接性分析。";
+  if (!review?.ok) {
+    const note = review
+      ? `定向包围与孤立网络检查不可用 · ${review.error}${state.baseDrc ? " · 上方显示原始双轴 DRC" : ""}`
+      : "等待定向包围与孤立网络检查。";
+    els.isolatedNets.appendChild(textElement("p", "analysis-note", note));
+    return;
+  }
+  if (!review.isolated_nets.length) {
+    els.isolatedNets.appendChild(textElement("p", "analysis-note", "无未标记、无过孔的单层网络候选。"));
+    return;
+  }
+  for (const net of review.isolated_nets) {
+    const layer = net.layers.map(([l, d]) => `L${l}:D${d}`).join(" · ");
+    const button = textElement("button", "isolated-net mono", "");
+    button.append(
+      textElement("strong", "", net.name),
+      textElement("span", "muted-val", `${layer} · ${net.poly_indices.length} 图形 ↗`),
+    );
+    button.disabled = !net.bbox;
+    button.addEventListener("click", () => {
+      clearDrcHighlight();
+      setViewMode("2d");
+      flyToBBox(net.bbox, net.name);
+      els.dockRight.classList.remove("open");
+    });
+    els.isolatedNets.appendChild(button);
+  }
+}
+
+export function applyDirectionalDrc(base, review) {
+  if (!review?.ok) return base;
+  if (!base) return review.drc;
+  const violations = [
+    ...base.violations.filter(({ kind }) => kind !== "enclosure"),
+    ...review.drc.violations,
+  ];
+  return {
+    ...base,
+    violation_count: violations.length,
+    violations,
+    approximate_rules: [...new Set([...base.approximate_rules, ...review.drc.approximate_rules])],
+  };
+}
+
+function analyzeDirectionalDrc() {
+  const cell = state.lib.cells[state.selectedCellIdx];
+  state.extensionReview = state.engine.analyze(120, cell.name, { axis: state.drcAxis });
+  state.drc = applyDirectionalDrc(state.baseDrc, state.extensionReview);
+}
+
+function hasDemoCmosLayers() {
+  const polys = state.flatData?.polygons ?? [];
+  return [2, 3].every((layer) => polys.some((p) => p.layer === layer && p.datatype === 0));
+}
+
+function compactNumber(value) {
+  return Number(value.toPrecision(8)).toString();
+}
+
+function renderSpicePanel() {
+  const cell = state.lib?.cells[state.selectedCellIdx];
+  const supported = hasDemoCmosLayers();
+  if (state.rightTab === "spice" && supported && !state.spice) {
+    state.spice = state.engine.analyze(117, cell.name);
+  }
+  const extracted = state.spice?.ok ? state.spice : null;
+  const legacySram = state.sampleIndex === 1;
+  els.openLvsSram.classList.toggle("hidden", !legacySram);
+  els.spiceCopy.disabled = els.spiceDownload.disabled = els.lvsUseExtracted.disabled = !extracted;
+  els.lvsControls.disabled = !supported || legacySram;
+  els.spiceDeck.classList.toggle("hidden", !extracted);
+  els.spiceDevices.classList.toggle("hidden", !extracted);
+  els.spiceDeck.textContent = extracted?.spice ?? "";
+  if (extracted) {
+    els.spiceNote.textContent = `${extracted.mosfets.length} 个器件 · ${extracted.ports.length} 个端口`;
+  } else if (legacySram) {
+    els.spiceNote.textContent = "层次 SRAM 样例缺少提取所需的电源连接。";
+  } else if (state.spice) {
+    els.spiceNote.textContent = `当前单元无法导出 SPICE · ${state.spice.error}`;
+  } else {
+    els.spiceNote.textContent = cell
+      ? "仅示例 CMOS 堆叠支持 SPICE 提取与 LVS。"
+      : "等待打开版图。";
+  }
+  // The bridge names each extracted device M<gate.id + 1>.
+  const gates = new Map((state.mos?.gates ?? []).map((gate) => [`M${gate.id + 1}`, gate]));
+  els.spiceDeviceCount.textContent = extracted?.mosfets.length ?? "";
+  els.spiceDeviceRows.replaceChildren(...(extracted?.mosfets ?? []).map((device) => {
+    const row = document.createElement("tr");
+    const name = document.createElement("td");
+    const gate = gates.get(device.name);
+    if (gate) {
+      const button = textElement("button", "tiny-btn mono spice-device", device.name);
+      button.title = "定位到 MOS 沟道";
+      button.addEventListener("pointerenter", () => previewSpiceGate(gate));
+      button.addEventListener("pointerleave", () => previewSpiceGate(null));
+      button.addEventListener("focus", () => previewSpiceGate(gate));
+      button.addEventListener("blur", () => previewSpiceGate(null));
+      button.addEventListener("click", () => {
+        state.selectedSpiceGate = gate;
+        setViewMode("2d");
+        flyToBBox(gate.bbox, device.name);
+        els.dockRight.classList.remove("open");
+      });
+      name.appendChild(button);
+    } else {
+      name.textContent = device.name;
+    }
+    const model = textElement("span", `mos-kind ${device.model.toLowerCase()}`, device.model);
+    const type = document.createElement("td");
+    type.appendChild(model);
+    row.append(name, type, ...[device.drain, device.gate, device.source, device.bulk,
+      `${compactNumber(device.width_m * 1e6)}/${compactNumber(device.length_m * 1e6)}`,
+    ].map((value) => textElement("td", "", value)));
+    return row;
+  }));
+}
+
+function previewSpiceGate(gate) {
+  state.hoveredSpiceGate = gate;
+  scheduleRender();
+}
+
+function useExtractedSpice() {
+  if (!state.spice?.ok) return;
+  els.lvsSchematic.value = state.spice.spice;
+  renderLvsResult(null);
+}
+
+async function copySpice() {
+  const extracted = state.spice;
+  if (!extracted?.ok) return;
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(extracted.spice);
+    copied = true;
+  } catch {
+    if (state.spice !== extracted) return;
+    try {
+      const selection = window.getSelection();
+      selection.selectAllChildren(els.spiceDeck);
+      copied = document.execCommand("copy");
+      if (copied) selection.removeAllRanges();
+    } catch {
+      // The deck remains selectable when clipboard access is unavailable.
+    }
+  }
+  if (state.spice === extracted) {
+    els.spiceNote.textContent = copied ? "已复制 SPICE 网表。" : "请选中网表并使用系统复制。";
+  }
+}
+
+function runLvs(options) {
+  if (els.lvsControls.disabled || !els.lvsTolerance.reportValidity()) return;
+  if ("schematic" in options && !options.schematic.trim()) {
+    renderLvsResult({ ok: false, error: "请填入参考 SPICE 网表。" });
+    els.lvsSchematic.focus();
+    return;
+  }
+  const cell = state.lib.cells[state.selectedCellIdx];
+  renderLvsResult(state.engine.analyze(118, cell.name, {
+    ...options,
+    relative_tolerance: els.lvsTolerance.valueAsNumber,
+  }));
+}
+
+function renderLvsResult(report) {
+  els.lvsStatus.replaceChildren();
+  els.lvsIssues.replaceChildren();
+  if (!report) return;
+  if (!report.ok) {
+    els.lvsStatus.appendChild(textElement("p", "analysis-note analysis-warning", report.error));
+    return;
+  }
+  const tone = { Clean: "pass", Mismatch: "fail", Inconclusive: "warn" }[report.status];
+  els.lvsStatus.append(
+    textElement("strong", `lvs-badge ${tone}`, report.status),
+    textElement("span", "muted-val", `${report.schematic_cell} · 版图 ${report.layout_devices} / 参考 ${report.schematic_devices} 个 MOS`),
+  );
+  for (const issue of report.issues) {
+    const card = textElement("div", "issue-card kind-error", "");
+    const devices = issue.layout_device || issue.schematic_device
+      ? `版图 ${issue.layout_device ?? "—"} / 参考 ${issue.schematic_device ?? "—"}` : "";
+    card.append(
+      textElement("div", "issue-tag", [issue.kind, issue.parameter].filter(Boolean).join(" · ")),
+      textElement("div", "issue-msg", issue.message),
+    );
+    if (devices) card.appendChild(textElement("div", "issue-loc mono", devices));
+    if (issue.measured != null || issue.expected != null) {
+      const display = (value) => value == null ? "—" : `${compactNumber(value)} m`;
+      card.appendChild(textElement("div", "issue-loc mono",
+        `Measured ${display(issue.measured)} / Expected ${display(issue.expected)}`));
+    }
+    els.lvsIssues.appendChild(card);
+  }
+}
+
+function populateDerivedLayers() {
+  const layers = new Map();
+  for (const { layer, datatype } of state.flatData?.polygons ?? []) {
+    layers.set(layerKey(layer, datatype), [layer, datatype]);
+  }
+  const ordered = [...layers.values()].sort(([a, ad], [b, bd]) => a - b || ad - bd);
+  const isSky130 = state.sampleIndex === SKY130_SAMPLE;
+  const preferred = isSky130 ? "68:20" : state.cmpLayer ? layerKey(...state.cmpLayer) : "";
+  for (const select of [els.derivedA, els.derivedB]) {
+    select.replaceChildren(...ordered.map(([layer, datatype]) => {
+      const key = layerKey(layer, datatype);
+      return new Option(`${getLayerMeta(layer, datatype).name} (${key})`, key);
+    }));
+  }
+  if (layers.has(preferred)) els.derivedA.value = preferred;
+  if (isSky130 && layers.has("67:20")) els.derivedB.value = "67:20";
+  if (ordered.length > 1 && els.derivedB.value === els.derivedA.value) els.derivedB.selectedIndex = 1;
+  els.derivedControls.disabled = !ordered.length;
+}
+
+function syncDerivedControls() {
+  const offset = els.derivedOp.value === "OFFSET";
+  els.derivedBLabel.classList.toggle("hidden", offset);
+  els.derivedB.classList.toggle("hidden", offset);
+  els.derivedB.disabled = offset;
+  els.derivedOffset.classList.toggle("hidden", !offset);
+  els.derivedDistance.disabled = els.derivedMiter.disabled = !offset;
+}
+
+function calculateDerivedLayer() {
+  const cell = state.lib?.cells[state.selectedCellIdx];
+  if (!cell || els.derivedControls.disabled) return;
+  const op = els.derivedOp.value;
+  const pair = (select) => select.value.split(":").map(Number);
+  const options = { op, a_layer: pair(els.derivedA) };
+  if (op === "OFFSET") {
+    options.distance = els.derivedDistance.valueAsNumber;
+    options.miter_limit = els.derivedMiter.valueAsNumber;
+  } else {
+    options.b_layer = pair(els.derivedB);
+  }
+  const start = performance.now();
+  const result = state.engine.analyze(119, cell.name, options);
+  const elapsedMs = performance.now() - start;
+  const description = op === "OFFSET"
+    ? `OFFSET ${els.derivedA.value} · ${options.distance} DBU · miter ${options.miter_limit}`
+    : `${els.derivedA.value} ${op} ${els.derivedB.value}`;
+  state.derived = result.ok ? { result, elapsedMs, description, visible: result.regions.length > 0 } : null;
+  renderDerivedResult(result.ok ? "" : result.error);
+  if (state.derived?.visible) setViewMode("2d");
+  scheduleRender();
+}
+
+function renderDerivedResult(error = "") {
+  const derived = state.derived;
+  els.derivedVisible.checked = Boolean(derived?.visible);
+  els.derivedVisible.disabled = !derived?.result.regions.length;
+  els.derivedClear.disabled = !derived && !error;
+  els.derivedMetrics.replaceChildren();
+  els.derivedStatus.classList.toggle("analysis-warning", Boolean(error));
+  els.derivedStatus.textContent = error || derived?.description
+    || (els.derivedControls.disabled ? "当前单元无可运算图层。" : "等待计算。");
+  if (!derived) return;
+  const { result, elapsedMs } = derived;
+  for (const [label, value] of [
+    ["填充面积", `${compactNumber(result.total_area_dbu2)} DBU²`],
+    ["物理面积", `${compactNumber(result.total_area_um2)} µm²`],
+    ["区域数", result.regions.length],
+    ["引擎耗时", `${elapsedMs.toFixed(2)} ms`],
+  ]) {
+    els.derivedMetrics.append(textElement("dt", "", label), textElement("dd", "", value));
+  }
+}
+
 function renderBinaryInspector() {
   const rp = state.recordsPage;
   const ur = rp.units_real8;
@@ -1781,7 +2212,12 @@ function resetViewport() {
   state.flatData = null;
   state.density = null;
   state.cmpLayer = null;
-  state.drc = null;
+  state.baseDrc = state.drc = state.extensionReview = null;
+  state.spice = null;
+  state.hoveredSpiceGate = state.selectedSpiceGate = null;
+  state.derived = null;
+  els.lvsSchematic.value = "";
+  renderLvsResult(null);
   state.netlist = null;
   state.mos = null;
   state.analysisErrors = [];
@@ -1801,6 +2237,10 @@ function renderCurrentLayout() {
   renderStatsAndCmp();
   renderNetsAndMos();
   renderAuditAndDrc();
+  renderSpicePanel();
+  populateDerivedLayers();
+  renderDerivedResult();
+  els.processSource.classList.toggle("hidden", state.sampleIndex !== SKY130_SAMPLE);
   fitToView(false);
 }
 
@@ -1825,7 +2265,8 @@ function analyzeCell(idx) {
   if (state.flatData?.polygons.length) {
     state.density = get("CMP 分析失败", 7, [4, 4], "density");
     state.cmpLayer = state.density?.cmp_layer ?? null;
-    state.drc = get("DRC 分析失败", 8, [-1, 0], "drc");
+    state.baseDrc = get("DRC 分析失败", 8, [-1, 0], "drc");
+    analyzeDirectionalDrc();
     const conn = get("网络与 MOS 分析失败", 12, [-1, 0]);
     state.netlist = conn?.netlist ?? null;
     state.mos = conn?.mos ?? null;
@@ -1838,6 +2279,8 @@ function analyzeCell(idx) {
 
 function clearCurrentLibrary(inputSize = 0) {
   state.inputSize = inputSize;
+  state.inputBytes = null;
+  state.sampleIndex = null;
   state.lib = null;
   state.selectedCellIdx = -1;
   state.loadError = "";
@@ -1849,10 +2292,13 @@ function clearCurrentLibrary(inputSize = 0) {
 
 }
 
-function loadGdsBytes(bytes, fileName = "") {
+function loadGdsBytes(bytes, fileName = "", sampleIndex = null) {
   const t0 = performance.now();
   clearCurrentLibrary(bytes.length);
-  const decoded = engineJson(14, bytes, 5, -1, 0);
+  state.inputBytes = bytes;
+  state.sampleIndex = sampleIndex;
+  updateSampleButtons();
+  const decoded = state.engine.openLayout(bytes);
   if (!decoded.ok) {
     state.loadError = `解码失败 · ${decoded.error}`;
     const result = engineJson(106, NO_INPUT, 5, -1, 0);
@@ -1892,22 +2338,25 @@ function loadBuiltInSample(sampleIdx) {
 
 function openBuiltInSample(sampleIdx) {
   try {
-    const res = state.engine.call(4, new Uint8Array(0), sampleIdx, -1, 0);
-    if (res.status !== 0) throw new Error(state.engine.decoder.decode(res.out));
-    document.querySelectorAll("#sample-switch .seg-btn").forEach((b) => {
-      b.classList.toggle("active", Number(b.dataset.sample) === sampleIdx);
-    });
-    loadGdsBytes(res.out);
+    loadGdsBytes(state.engine.sample(sampleIdx), "", sampleIdx);
   } catch (error) {
     showOperationStatus(`样例打开失败 · ${error.message}`);
   }
+}
+
+function updateSampleButtons() {
+  document.querySelectorAll("#sample-switch .seg-btn").forEach((button) => {
+    const active = Number(button.dataset.sample) === state.sampleIndex;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
 }
 
 function showFileLoadError(fileName, message) {
   state.engine.call(15, NO_INPUT);
   clearCurrentLibrary();
   state.loadError = message;
-  document.querySelectorAll("#sample-switch .seg-btn.active").forEach((button) => button.classList.remove("active"));
+  updateSampleButtons();
   els.perfTiming.textContent = "—";
   els.viewportMeta.textContent = fileName + " · 打开失败";
   renderCurrentLayout();
@@ -1928,7 +2377,6 @@ async function openFile(file) {
   }
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
-    document.querySelectorAll("#sample-switch .seg-btn.active").forEach((button) => button.classList.remove("active"));
     loadGdsBytes(bytes, file.name);
   } catch (error) {
     showFileLoadError(file.name, "打开失败 · " + error.message);
@@ -1937,9 +2385,34 @@ async function openFile(file) {
 
 function updateEngineBadge() {
   if (!state.engine) return;
-  const prefix = state.engine.kind === "wasm-gc" ? "Wasm-GC · 0 imports" : "JS Fallback";
+  const prefix = state.engine.kind === "wasm-gc" ? "0 imports" : "JS Offline";
   els.badge.className = "engine-badge mono " + (state.engine.kind === "wasm-gc" ? "wasm" : "js");
   els.badge.textContent = `${prefix} · ${state.lastTimingMs.toFixed(1)} ms`;
+  els.engineSelect.value = state.engine.kind;
+}
+
+function switchEngine(kind) {
+  if (state.busy || kind === state.engine.kind) {
+    els.engineSelect.value = state.engine.kind;
+    return;
+  }
+  void runBusy("正在切换引擎", async () => {
+    const start = performance.now();
+    const previous = state.engine;
+    try {
+      const next = await MoonGdsEngine.load(kind);
+      if (state.inputBytes) {
+        const opened = next.openLayout(state.inputBytes);
+        if (!opened.ok && !state.loadError) throw new Error(opened.error);
+      }
+      previous.call(15, NO_INPUT);
+      state.engine = next;
+      showOperationStatus();
+      updateTiming(start);
+    } finally {
+      els.engineSelect.value = state.engine.kind;
+    }
+  });
 }
 
 function setViewMode(mode) {
@@ -1969,8 +2442,16 @@ function setTool(tool) {
 }
 
 function setRightTab(tab) {
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  state.rightTab = tab;
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    const active = b.dataset.tab === tab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+  if (tab === "spice") renderSpicePanel();
+  state.hoveredSpiceGate = null;
+  scheduleRender();
 }
 
 function updateRulerPill() {
@@ -1995,13 +2476,10 @@ function getVisibleLayerPairs() {
     .map((l) => [l.layer, l.datatype]);
 }
 
-function makeFramedPayload(optsObj) {
+export function makeFramedPayload(optsObj) {
   const optsBytes = new TextEncoder().encode(JSON.stringify(optsObj));
   const payload = new Uint8Array(4 + optsBytes.length);
-  payload[0] = (optsBytes.length >>> 24) & 0xff;
-  payload[1] = (optsBytes.length >>> 16) & 0xff;
-  payload[2] = (optsBytes.length >>> 8) & 0xff;
-  payload[3] = optsBytes.length & 0xff;
+  new DataView(payload.buffer).setUint32(0, optsBytes.length);
   payload.set(optsBytes, 4);
   return payload;
 }
@@ -2014,6 +2492,59 @@ function wireEvents() {
 
   document.querySelectorAll("[data-vmode]").forEach((b) => {
     b.addEventListener("click", () => setViewMode(b.dataset.vmode));
+  });
+  els.engineSelect.addEventListener("change", () => switchEngine(els.engineSelect.value));
+  els.drcAxis.addEventListener("change", () => {
+    state.drcAxis = els.drcAxis.value;
+    if (state.flatData?.polygons.length) analyzeDirectionalDrc();
+    clearDrcHighlight();
+  });
+  els.spiceCopy.addEventListener("click", copySpice);
+  els.spiceDownload.addEventListener("click", () => {
+    if (!state.spice?.ok) return;
+    const blob = new Blob([state.spice.spice], { type: "text/plain;charset=utf-8" });
+    triggerDownload(blob, `${state.spice.cell}.spice`);
+  });
+  els.openLvsSram.addEventListener("click", () => void runBusy("正在打开 4×4 SRAM LVS 样例", () => {
+    openBuiltInSample(ROUTED_SRAM_SAMPLE);
+    if (state.sampleIndex === ROUTED_SRAM_SAMPLE) {
+      if (state.rightTab !== "spice") setRightTab("spice");
+      useExtractedSpice();
+    }
+  }));
+  els.lvsUseExtracted.addEventListener("click", useExtractedSpice);
+  els.lvsCompareGolden.addEventListener("click", () => void runBusy("正在运行 LVS", () => {
+    runLvs({ golden: els.lvsGolden.value });
+  }));
+  els.lvsRun.addEventListener("click", () => void runBusy("正在运行 LVS", () => {
+    runLvs({ schematic: els.lvsSchematic.value });
+  }));
+  for (const input of [els.lvsGolden, els.lvsSchematic, els.lvsTolerance]) {
+    input.addEventListener("input", () => renderLvsResult(null));
+  }
+  els.derivedOp.addEventListener("change", syncDerivedControls);
+  els.derivedDistanceRange.addEventListener("input", () => {
+    els.derivedDistance.value = els.derivedDistanceRange.value;
+  });
+  els.derivedDistance.addEventListener("input", () => {
+    els.derivedDistanceRange.value = els.derivedDistance.value;
+  });
+  els.derivedForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void runBusy("正在计算派生层", () => {
+      if (els.derivedForm.reportValidity()) calculateDerivedLayer();
+    });
+  });
+  els.derivedVisible.addEventListener("change", () => {
+    if (!state.derived) return;
+    state.derived.visible = els.derivedVisible.checked;
+    if (state.derived.visible) setViewMode("2d");
+    scheduleRender();
+  });
+  els.derivedClear.addEventListener("click", () => {
+    state.derived = null;
+    renderDerivedResult();
+    scheduleRender();
   });
   els.btnToolSelect.addEventListener("click", () => setTool("select"));
   els.btnToolRuler.addEventListener("click", () => setTool("ruler"));
@@ -2170,6 +2701,10 @@ function wireEvents() {
     const report = {
       library: state.lib?.name ?? "", audit: state.lib?.audit ?? null,
       drc: state.drc, density: state.density, netlist: state.netlist, mos: state.mos,
+      enclosure_axis: state.extensionReview?.ok ? state.extensionReview.axis : state.drc ? "both" : null,
+      isolated_nets: state.extensionReview?.isolated_nets ?? null,
+      incomplete_diffusion: state.extensionReview?.incomplete_diffusion ?? state.netlist?.incomplete_diffusion ?? null,
+      directional_drc_error: state.extensionReview?.ok === false ? state.extensionReview.error : null,
       errors: [state.loadError, ...state.analysisErrors].filter(Boolean),
     };
     try {
@@ -2305,7 +2840,7 @@ function wireEvents() {
 
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (e.target.matches?.("input, select, textarea")) return;
     const k = e.key.toLowerCase();
     if (k === "v") setTool("select");
     else if (k === "r") setTool("ruler");
@@ -2321,6 +2856,7 @@ function wireEvents() {
       updateRulerPill();
       showPolygonCard(-1);
       setTracedNet(-1);
+      state.hoveredSpiceGate = state.selectedSpiceGate = null;
       clearDrcHighlight();
       scheduleRender();
     }
@@ -2438,7 +2974,10 @@ async function main() {
     return;
   }
   wireEvents();
+  updateEngineBadge();
+  els.engineSelect.disabled = false;
+  setRightTab("stats");
   loadBuiltInSample(3); // 5-Stage CMOS Ring Oscillator by default
 }
 
-main();
+if (els) void main();

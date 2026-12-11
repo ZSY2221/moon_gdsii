@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { applyDirectionalDrc, makeFramedPayload, MoonGdsEngine } from "./app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPath = path.join(__dirname, "engine", "gdsii_bridge.wasm");
@@ -31,6 +32,7 @@ function framePayload(optsObj, gdsBytes) {
 
 async function testEngine(label, exp) {
   const dec = new TextDecoder();
+  const frontend = new MoonGdsEngine(exp, label);
 
   // Sample 0: CMOS NAND2 (audit-clean, DRC-clean = 0, 5 nets, 4 MOS)
   const s0 = invoke(exp, 4, new Uint8Array(0), 0);
@@ -192,31 +194,54 @@ async function testEngine(label, exp) {
     assert.equal(mos.bulk, mos.model === "PMOS" ? "VDD" : "GND");
     assert.ok(mos.drain && mos.source);
   }
-  assert.equal(invoke(exp, 14, s0.out).status, 0);
-  assert.deepEqual(rpc(117, { cell: "NAND2_X1" }), spice);
-  const clean = rpc(118, { golden: "nand2" });
+  assert.equal(frontend.openLayout(s0.out).ok, true);
+  assert.deepEqual(frontend.analyze(117, "NAND2_X1"), spice);
+  const clean = frontend.analyze(118, "NAND2_X1", { golden: "nand2", relative_tolerance: 0.01 });
   assert.equal(clean.status, "Clean");
   assert.equal(clean.layout_devices, 4);
   assert.deepEqual(clean.issues, []);
 
-  const inv = invoke(exp, 4, empty, 4);
-  assert.equal(inv.status, 0);
+  const inv = frontend.sample(4);
   const golden = [
     ".SUBCKT inv_ref OUT IN VDD GND",
     "MP VDD IN OUT VDD PMOS W=1.2e-6 L=200n",
     "MN OUT IN GND GND NMOS W=1u L=0.2u",
     ".ENDS inv_ref",
   ].join("\n");
-  assert.equal(rpc(18, { golden: "inv" }, inv.out).status, "Clean");
-  assert.equal(rpc(18, { schematic: golden }, inv.out).status, "Clean");
-  const mismatch = rpc(18, { schematic: golden.replace("200n", "300n") }, inv.out);
+  assert.equal(frontend.openLayout(inv).ok, true);
+  assert.equal(frontend.analyze(118, "INV", { golden: "inv" }).status, "Clean");
+  assert.equal(rpc(18, { schematic: golden }, inv).status, "Clean");
+  const mismatch = rpc(18, { schematic: golden.replace("200n", "300n") }, inv);
   assert.equal(mismatch.status, "Mismatch");
   const changed = mismatch.issues.find((issue) => issue.kind === "Dimension");
   assert.equal(changed.parameter, "L");
   assert.ok(Math.abs(changed.measured - 2e-7) < 1e-18);
   assert.ok(Math.abs(changed.expected - 3e-7) < 1e-18);
-  assert.match(rpc(18, { golden: "inv", schematic: golden }, inv.out, 1).error, /exactly one/);
-  assert.match(rpc(18, { schematic: ".SUBCKT" }, inv.out, 1).error, /SPICE/);
+  assert.match(rpc(18, { golden: "inv", schematic: golden }, inv, 1).error, /exactly one/);
+  assert.match(rpc(18, { schematic: ".SUBCKT" }, inv, 1).error, /SPICE/);
+
+  // The UI uses the electrically routed fixture for SRAM LVS, and keeps the
+  // original 189-polygon hierarchy demo as its own sample.
+  for (const [bytes, cell, devices] of [
+    [s3.out, "RING_OSC_5_TOP", 10],
+    [frontend.sample(5), "SRAM_4X4_6T", 96],
+  ]) {
+    assert.deepEqual(frontend.openLayout(bytes).top_cells, [cell]);
+    const extracted = frontend.analyze(117, cell);
+    assert.equal(extracted.ok, true, extracted.error);
+    assert.equal(extracted.mosfets.length, devices);
+    const check = (schematic, relative_tolerance = 0.01) =>
+      frontend.analyze(118, cell, { schematic, relative_tolerance });
+    assert.equal(check(extracted.spice).status, "Clean");
+    const damaged = extracted.spice.replace(/W=[^ ]+/, "W=99u");
+    const badWidth = check(damaged);
+    assert.equal(badWidth.status, "Mismatch");
+    assert.ok(badWidth.issues.some(({ kind, parameter, measured, expected }) =>
+      kind === "Dimension" && parameter === "W" && measured < expected));
+    assert.equal(check(damaged, 1).status, "Clean");
+    const badNode = extracted.spice.replace(/^(M\d+ \S+) \S+/m, "$1 BREAK");
+    assert.equal(check(badNode).status, "Mismatch");
+  }
 
   function rect(layer, x0, y0, x1, y1) {
     return { kind: "boundary", layer, points: [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]] };
@@ -229,22 +254,22 @@ async function testEngine(label, exp) {
       rect(41, 20, 20, 80, 80),
       rect(6, 210, 100, 310, 200),
       rect(7, 160, 99, 360, 201),
-      rect(7, 600, 30, 700, 130),
+      rect(7, 600, 30, 650, 130),
     ] }],
   })));
   assert.equal(reviewLayout.status, 0);
-  assert.equal(invoke(exp, 14, reviewLayout.out).status, 0);
+  assert.equal(frontend.openLayout(reviewLayout.out).ok, true);
   for (const [op, area] of [["OR", 10000], ["AND", 3600], ["SUB", 6400], ["XOR", 6400]]) {
     const opts = { op, a_layer: [40, 0], b_layer: [41, 0] };
-    const mask = rpc(119, opts);
-    assert.deepEqual(mask, rpc(19, opts, reviewLayout.out));
+    const mask = frontend.analyze(119, "TOP", opts);
+    assert.deepEqual(mask, rpc(19, { ...opts, cell: "TOP" }, reviewLayout.out));
     assert.equal(mask.regions.length, 1);
     assert.equal(mask.regions[0].holes.length, ["SUB", "XOR"].includes(op) ? 1 : 0);
     assert.ok(Math.abs(mask.total_area_dbu2 - area) < 1e-8);
     assert.ok(Math.abs(mask.total_area_um2 - area * 4e-6) < 1e-12);
   }
   for (const [distance, area] of [[10, 14400], [-10, 6400], [-51, 0]]) {
-    const mask = rpc(119, { op: "offset", a_layer: [40, 0], distance });
+    const mask = frontend.analyze(119, "TOP", { op: "OFFSET", a_layer: [40, 0], distance, miter_limit: 2 });
     assert.ok(Math.abs(mask.total_area_dbu2 - area) < 1e-8);
     if (area === 0) {
       assert.deepEqual(mask.regions, []);
@@ -254,34 +279,66 @@ async function testEngine(label, exp) {
   assert.match(rpc(119, { op: "or", a_layer: [40.5, 0] }, empty, 1).error, /a_layer/);
   assert.match(rpc(119, { op: "offset", a_layer: [40, 0] }, empty, 1).error, /distance/);
 
-  const x = rpc(120, { axis: "x" });
+  const x = frontend.analyze(120, "TOP", { axis: "x" });
   assert.equal(x.drc.violation_count, 0);
   assert.equal(x.incomplete_diffusion, false);
   assert.equal(x.isolated_nets.length, 1);
   assert.deepEqual(x.isolated_nets[0].poly_indices, [4]);
-  const y = rpc(20, { axis: "y" }, reviewLayout.out);
+  assert.deepEqual(x.isolated_nets[0].bbox, { min_x: 600, min_y: 30, max_x: 650, max_y: 130 });
+  const y = frontend.analyze(120, "TOP", { axis: "y" });
+  assert.deepEqual(y, rpc(20, { cell: "TOP", axis: "y" }, reviewLayout.out));
   assert.equal(y.drc.violation_count, 1);
   assert.equal(y.drc.violations[0].rule_name, "CO.E.M1");
   assert.match(y.drc.violations[0].message, /Y extension/);
+  const both = frontend.analyze(120, "TOP", { axis: "both" });
+  const full = frontend.callJson(108, empty).drc;
+  assert.deepEqual(applyDirectionalDrc(full, both), full);
+  assert.deepEqual(applyDirectionalDrc(full, x).violations.map((v) => v.kind), ["min_width"]);
+  assert.deepEqual(applyDirectionalDrc(full, y).violations.map((v) => v.kind), ["min_width", "enclosure"]);
+
   assert.match(rpc(120, { axis: "z" }, empty, 1).error, /axis/);
+  assert.equal(frontend.openLayout(s2.out).ok, true);
+  const unsupported = frontend.analyze(120, "DEFECTIVE_TOP", { axis: "x" });
+  assert.match(unsupported.error, /DanglingReference/);
+  assert.deepEqual(applyDirectionalDrc(drc2.drc, unsupported), drc2.drc);
+
+  const rotated = frontend.call(3, enc.encode(JSON.stringify({
+    name: "ROTATED_DIFFUSION",
+    cells: [
+      { name: "UNIT", elements: [rect(2, 0, 0, 100, 60), rect(3, 45, -40, 55, 100)] },
+      { name: "TOP", elements: [{ kind: "sref", sname: "UNIT", origin: [0, 0], angle: 45 }] },
+    ],
+  })));
+  assert.equal(rotated.status, 0);
+  assert.equal(frontend.openLayout(rotated.out).ok, true);
+  assert.equal(frontend.analyze(120, "TOP", { axis: "both" }).incomplete_diffusion, true);
+
   assert.equal(invoke(exp, 15).status, 0);
   assert.match(rpc(117, {}, empty, 1).error, /session/);
 
-  const sky130 = invoke(exp, 4, empty, 6);
-  assert.equal(sky130.status, 0);
-  assert.deepEqual(Buffer.from(sky130.out), fs.readFileSync(path.join(
+  const sky130 = frontend.sample(6);
+  assert.deepEqual(Buffer.from(sky130), fs.readFileSync(path.join(
     __dirname, "../tools/oracle/fixtures/sky130/sky130_fd_sc_hd__nand2_1.gds",
   )));
-  const skyLib = JSON.parse(dec.decode(invoke(exp, 1, sky130.out).out));
+  const skyLib = frontend.openLayout(sky130);
   assert.deepEqual(skyLib.top_cells, ["sky130_fd_sc_hd__nand2_1"]);
   const skyIndex = skyLib.cells.findIndex((cell) => cell.name === skyLib.top_cells[0]);
-  const skyFlat = JSON.parse(dec.decode(invoke(exp, 2, sky130.out, skyIndex).out));
+  const skyFlat = frontend.callJson(102, empty, skyIndex);
   assert.ok(skyFlat.ok && skyFlat.polygons.length > 0);
+  assert.equal(frontend.analyze(117, skyLib.top_cells[0]).ok, false);
+  assert.equal(frontend.analyze(119, skyLib.top_cells[0], { op: "OR", a_layer: [67, 20], b_layer: [68, 20] }).ok, true);
 
   console.log(
-    `[smoke_test] ${label}: ALL PASS (RingOsc=0 DRC/7 nets/10 MOS, SRAM=189 polys/0 DRC/68 MOS, NAND2=0 DRC/5 nets/4 MOS, Defects=6 DRC, REAL8=${rec3.units_real8.user_unit.hex}, SVG=${svgRes.out.length}B)`
+    `[smoke_test] ${label}: ALL PASS (presets, exports, SPICE/LVS, Boolean/Sizing, directional DRC, isolated nets)`
   );
 }
+
+// Retained requests use a four-byte big-endian UTF-8 length with no GDS suffix.
+const options = { cell: "TOP", schematic: `* ${"参考".repeat(80)}\n.SUBCKT TOP\n.ENDS TOP` };
+const frame = makeFramedPayload(options);
+assert.deepEqual(frame, framePayload(options, new Uint8Array(0)));
+assert.equal(new DataView(frame.buffer).getUint32(0), frame.length - 4);
+assert.deepEqual(JSON.parse(new TextDecoder().decode(frame.subarray(4))), options);
 
 const wasmMod = new WebAssembly.Module(fs.readFileSync(wasmPath));
 assert.deepEqual(WebAssembly.Module.imports(wasmMod), []);

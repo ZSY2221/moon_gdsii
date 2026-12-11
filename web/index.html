@@ -29,6 +29,7 @@
         <button class="seg-btn" data-sample="1" title="Hierarchical 4x4 SRAM Macro (DRC Clean)"><span class="lbl-full">4×4 </span>SRAM</button>
         <button class="seg-btn" data-sample="0" title="CMOS NAND2 Standard Cell (DRC Clean)">NAND2</button>
         <button class="seg-btn" data-sample="2" title="Tapeout &amp; DRC Defect Sample">Defects</button>
+        <button class="seg-btn" data-sample="6" title="sky130_fd_sc_hd__nand2_1 · SkyWater SKY130 HD">SKY130 NAND2</button>
       </div>
       <label class="btn btn-outline tb-open-desk" for="file-input" title="Load Local GDSII Stream">打开 .gds</label>
       <input id="file-input" type="file" accept=".gds,.gds2,.sf" hidden />
@@ -60,7 +61,11 @@
         <button id="btn-export-json" class="btn btn-outline" title="导出流片合规与 DRC 报告 JSON">JSON</button>
       </div>
       <button id="btn-theme" class="btn btn-outline" title="切换 Photomask Obsidian / Cleanroom Paper 主题">纸白</button>
-      <button id="btn-drawer-right" class="btn btn-icon mobile-only" title="统计、网络、DRC 与二进制">检查</button>
+      <button id="btn-drawer-right" class="btn btn-icon mobile-only" title="检查与物理验证">检查</button>
+      <select id="engine-select" class="cmp-select mono" aria-label="切换本地引擎" disabled>
+        <option value="wasm-gc">Wasm-GC</option>
+        <option value="js">JS</option>
+      </select>
       <span id="engine-badge" class="engine-badge loading mono">Loading...</span>
     </div>
   </header>
@@ -163,10 +168,11 @@
             <div id="scale-bar" class="scale-line"></div>
             <span id="scale-label">1.00 µm</span>
           </div>
-          <span class="hud-sep"></span>
+          <span class="hud-sep cursor-coords-sep"></span>
           <span id="cursor-coords">X: 0.000 µm  Y: 0.000 µm  (0, 0 DBU)</span>
         </div>
         <div class="hud-right">
+          <a id="process-source" class="process-source hidden" href="./engine/THIRD_PARTY_NOTICES.txt">SkyWater SKY130 HD · Apache-2.0</a>
           <span id="viewport-meta" class="hud-meta">Ready</span>
           <span class="hud-sep hud-meta-sep"></span>
           <span id="perf-timing" class="hud-timing">0.0 ms</span>
@@ -184,6 +190,8 @@
           DRC/审计 <span id="tab-drc-badge" class="tab-badge mono">0</span>
         </button>
         <button class="tab-btn" data-tab="binary" role="tab">二进制</button>
+        <button class="tab-btn" data-tab="spice" role="tab">SPICE / LVS</button>
+        <button class="tab-btn" data-tab="boolean" role="tab">布尔 / Sizing</button>
       </nav>
 
       <div id="tab-stats" class="tab-panel active">
@@ -219,6 +227,14 @@
       </div>
 
       <div id="tab-drc" class="tab-panel">
+        <label class="drc-axis-row">
+          <span>包围检查轴向</span>
+          <select id="drc-axis" class="cmp-select mono" disabled>
+            <option value="both">双轴 Both</option>
+            <option value="x">仅 X 轴</option>
+            <option value="y">仅 Y 轴</option>
+          </select>
+        </label>
         <div id="drc-banner" class="status-banner"></div>
         <div class="filter-row" role="group" aria-label="Issue Filters">
           <button class="tiny-btn active" data-filter="all">全部</button>
@@ -226,7 +242,104 @@
           <button class="tiny-btn" data-filter="error">错误</button>
           <button class="tiny-btn" data-filter="warning">警告</button>
         </div>
-        <div id="issues-list" class="scroll-area"></div>
+        <div class="scroll-area">
+          <div id="issues-list"></div>
+          <section class="analysis-section">
+            <h2>扩散提取 <span class="mono">incomplete_diffusion</span></h2>
+            <p id="diffusion-status" class="analysis-note" role="status"></p>
+          </section>
+          <section class="analysis-section">
+            <h2>孤立网络候选 <span lang="en">Isolated Nets</span></h2>
+            <div id="isolated-nets"></div>
+          </section>
+        </div>
+      </div>
+
+      <div id="tab-spice" class="tab-panel">
+        <div class="scroll-area analysis-scroll">
+          <section class="analysis-section">
+            <div class="analysis-actions">
+              <h2>四端 MOS · SPICE</h2>
+              <button id="spice-copy" class="tiny-btn" disabled>复制</button>
+              <button id="spice-download" class="tiny-btn" disabled>下载 .spice</button>
+            </div>
+            <p id="spice-note" class="analysis-note" role="status"></p>
+            <pre id="spice-deck" class="spice-deck mono hidden" tabindex="0" aria-label="提取的 SPICE 网表"></pre>
+            <button id="open-lvs-sram" class="tiny-btn hidden">打开已布线的 4×4 SRAM 并填入参考</button>
+          </section>
+          <section class="analysis-section">
+            <h2>LVS 校验</h2>
+            <fieldset id="lvs-controls" class="analysis-fields" disabled>
+              <div class="analysis-actions">
+                <select id="lvs-golden" class="cmp-select mono" aria-label="内置黄金网表">
+                  <option value="nand2">NAND2</option>
+                  <option value="inv">INV</option>
+                </select>
+                <button id="lvs-compare-golden" class="tiny-btn">对比内置黄金网表</button>
+              </div>
+              <div class="analysis-actions">
+                <label for="lvs-schematic">参考 SPICE</label>
+                <button id="lvs-use-extracted" class="tiny-btn" disabled>填入当前提取 SPICE</button>
+              </div>
+              <textarea id="lvs-schematic" class="analysis-input mono" rows="5" spellcheck="false"
+                placeholder=".SUBCKT …"></textarea>
+              <div class="analysis-actions">
+                <label for="lvs-tolerance" title="比例 0.01 表示 1%">相对容差</label>
+                <input id="lvs-tolerance" class="analysis-input mono" type="number" min="0" step="any" value="0.01" required />
+                <button id="lvs-run" class="btn analysis-primary">运行 LVS</button>
+              </div>
+            </fieldset>
+            <div id="lvs-status" class="lvs-status" role="status"></div>
+            <div id="lvs-issues"></div>
+          </section>
+          <section id="spice-devices" class="analysis-section hidden">
+            <h2>MOSFET <span id="spice-device-count" class="pill mono"></span></h2>
+            <div class="device-table-scroll" tabindex="0" role="region" aria-label="提取的 MOSFET 参数">
+              <table class="rec-table device-table mono">
+                <thead><tr><th>器件</th><th>类型</th><th>D</th><th>G</th><th>S</th><th>B</th><th>W/L µm</th></tr></thead>
+                <tbody id="spice-device-rows"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <div id="tab-boolean" class="tab-panel">
+        <div class="scroll-area analysis-scroll">
+          <section class="analysis-section">
+            <h2>派生图层</h2>
+            <form id="derived-form">
+              <fieldset id="derived-controls" class="analysis-fields" disabled>
+                <div class="analysis-parameters">
+                  <label for="derived-a">Layer A</label>
+                  <select id="derived-a" class="cmp-select mono" required></select>
+                  <label for="derived-op">操作</label>
+                  <select id="derived-op" class="cmp-select mono">
+                    <option>OR</option><option>AND</option><option>SUB</option><option>XOR</option><option>OFFSET</option>
+                  </select>
+                  <label for="derived-b" id="derived-b-label">Layer B</label>
+                  <select id="derived-b" class="cmp-select mono" required></select>
+                </div>
+                <div id="derived-offset" class="analysis-parameters hidden">
+                  <label for="derived-distance">Distance (DBU)</label>
+                  <input id="derived-distance" class="analysis-input mono" type="number" step="any" value="100" required disabled />
+                  <input id="derived-distance-range" type="range" min="-1000" max="1000" value="100" aria-label="Distance (DBU) 滑块" />
+                  <label for="derived-miter">Miter limit</label>
+                  <input id="derived-miter" class="analysis-input mono" type="number" min="2" step="any" value="2" required disabled />
+                </div>
+                <button class="btn analysis-primary" type="submit">计算</button>
+              </fieldset>
+            </form>
+          </section>
+          <section class="analysis-section">
+            <div class="analysis-actions">
+              <label class="derived-visibility"><input id="derived-visible" type="checkbox" disabled /> 叠加到 2D</label>
+              <button id="derived-clear" class="tiny-btn" disabled>清除</button>
+            </div>
+            <p id="derived-status" class="analysis-note" role="status"></p>
+            <dl id="derived-metrics" class="analysis-metrics mono"></dl>
+          </section>
+        </div>
       </div>
 
       <div id="tab-binary" class="tab-panel">

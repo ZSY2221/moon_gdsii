@@ -755,12 +755,14 @@ pub fn region_offset(
   } else {
     PointF::new(0.0, 0.0)
   }
-  let shifted = translated_regions(input, PointF::new(-anchor.x, -anchor.y))
-  let merged = region_boolean(shifted, [], Union, precision~)
+  // Normalize the input on the same lattice as a standalone Boolean union.
+  // Rebase the normalized rings for offset arithmetic, after rounding ties.
+  let merged = region_boolean(input, [], Union, precision~)
   if distance.abs() < precision * 0.5 || merged.is_empty() {
-    return restore_region_origin(merged, anchor)
+    return merged
   }
-  let prepared = merged.map(fn(region) {
+  let shifted = translated_regions(merged, PointF::new(-anchor.x, -anchor.y))
+  let prepared = shifted.map(fn(region) {
     Region::new(
       simplify_sizing_ring(region.outer, precision),
       holes=region.holes.map(fn(ring) { simplify_sizing_ring(ring, precision) }),

@@ -169,6 +169,115 @@ async function testEngine(label, exp) {
   assert.equal(invoke(exp, 15).status, 0);
   assert.notEqual(invoke(exp, 102).status, 0);
 
+  // Commands 17–20 use the same framing for direct and retained input.
+  const empty = new Uint8Array(0);
+  const rpc = (command, opts, bytes = empty, status = 0) => {
+    const reply = invoke(exp, command, framePayload(opts, bytes));
+    const parsed = JSON.parse(dec.decode(reply.out));
+    assert.equal(reply.status, status, JSON.stringify(parsed));
+    assert.equal(parsed.ok, status === 0);
+    return parsed;
+  };
+
+  const spice = rpc(17, {}, s0.out);
+  assert.match(spice.spice, /^\.SUBCKT NAND2_X1 /);
+  assert.match(spice.spice, /\.ENDS NAND2_X1\n$/);
+  assert.deepEqual([...spice.ports].sort(), ["A", "B", "GND", "VDD", "Y"]);
+  assert.equal(spice.mosfets.length, 4);
+  for (const mos of spice.mosfets) {
+    assert.ok(["PMOS", "NMOS"].includes(mos.model));
+    assert.ok(Math.abs(mos.width_m - (mos.model === "PMOS" ? 1.2e-6 : 1e-6)) < 1e-18);
+    assert.ok(Math.abs(mos.length_m - 3.5e-7) < 1e-18);
+    assert.ok(mos.gate === "A" || mos.gate === "B");
+    assert.equal(mos.bulk, mos.model === "PMOS" ? "VDD" : "GND");
+    assert.ok(mos.drain && mos.source);
+  }
+  assert.equal(invoke(exp, 14, s0.out).status, 0);
+  assert.deepEqual(rpc(117, { cell: "NAND2_X1" }), spice);
+  const clean = rpc(118, { golden: "nand2" });
+  assert.equal(clean.status, "Clean");
+  assert.equal(clean.layout_devices, 4);
+  assert.deepEqual(clean.issues, []);
+
+  const inv = invoke(exp, 4, empty, 4);
+  assert.equal(inv.status, 0);
+  const golden = [
+    ".SUBCKT inv_ref OUT IN VDD GND",
+    "MP VDD IN OUT VDD PMOS W=1.2e-6 L=200n",
+    "MN OUT IN GND GND NMOS W=1u L=0.2u",
+    ".ENDS inv_ref",
+  ].join("\n");
+  assert.equal(rpc(18, { golden: "inv" }, inv.out).status, "Clean");
+  assert.equal(rpc(18, { schematic: golden }, inv.out).status, "Clean");
+  const mismatch = rpc(18, { schematic: golden.replace("200n", "300n") }, inv.out);
+  assert.equal(mismatch.status, "Mismatch");
+  const changed = mismatch.issues.find((issue) => issue.kind === "Dimension");
+  assert.equal(changed.parameter, "L");
+  assert.ok(Math.abs(changed.measured - 2e-7) < 1e-18);
+  assert.ok(Math.abs(changed.expected - 3e-7) < 1e-18);
+  assert.match(rpc(18, { golden: "inv", schematic: golden }, inv.out, 1).error, /exactly one/);
+  assert.match(rpc(18, { schematic: ".SUBCKT" }, inv.out, 1).error, /SPICE/);
+
+  function rect(layer, x0, y0, x1, y1) {
+    return { kind: "boundary", layer, points: [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]] };
+  }
+  const reviewLayout = invoke(exp, 3, enc.encode(JSON.stringify({
+    name: "RPC",
+    meters_per_dbu: 2e-9,
+    cells: [{ name: "TOP", elements: [
+      rect(40, 0, 0, 100, 100),
+      rect(41, 20, 20, 80, 80),
+      rect(6, 210, 100, 310, 200),
+      rect(7, 160, 99, 360, 201),
+      rect(7, 600, 30, 700, 130),
+    ] }],
+  })));
+  assert.equal(reviewLayout.status, 0);
+  assert.equal(invoke(exp, 14, reviewLayout.out).status, 0);
+  for (const [op, area] of [["OR", 10000], ["AND", 3600], ["SUB", 6400], ["XOR", 6400]]) {
+    const opts = { op, a_layer: [40, 0], b_layer: [41, 0] };
+    const mask = rpc(119, opts);
+    assert.deepEqual(mask, rpc(19, opts, reviewLayout.out));
+    assert.equal(mask.regions.length, 1);
+    assert.equal(mask.regions[0].holes.length, ["SUB", "XOR"].includes(op) ? 1 : 0);
+    assert.ok(Math.abs(mask.total_area_dbu2 - area) < 1e-8);
+    assert.ok(Math.abs(mask.total_area_um2 - area * 4e-6) < 1e-12);
+  }
+  for (const [distance, area] of [[10, 14400], [-10, 6400], [-51, 0]]) {
+    const mask = rpc(119, { op: "offset", a_layer: [40, 0], distance });
+    assert.ok(Math.abs(mask.total_area_dbu2 - area) < 1e-8);
+    if (area === 0) {
+      assert.deepEqual(mask.regions, []);
+      assert.equal(mask.bbox, null);
+    }
+  }
+  assert.match(rpc(119, { op: "or", a_layer: [40.5, 0] }, empty, 1).error, /a_layer/);
+  assert.match(rpc(119, { op: "offset", a_layer: [40, 0] }, empty, 1).error, /distance/);
+
+  const x = rpc(120, { axis: "x" });
+  assert.equal(x.drc.violation_count, 0);
+  assert.equal(x.incomplete_diffusion, false);
+  assert.equal(x.isolated_nets.length, 1);
+  assert.deepEqual(x.isolated_nets[0].poly_indices, [4]);
+  const y = rpc(20, { axis: "y" }, reviewLayout.out);
+  assert.equal(y.drc.violation_count, 1);
+  assert.equal(y.drc.violations[0].rule_name, "CO.E.M1");
+  assert.match(y.drc.violations[0].message, /Y extension/);
+  assert.match(rpc(120, { axis: "z" }, empty, 1).error, /axis/);
+  assert.equal(invoke(exp, 15).status, 0);
+  assert.match(rpc(117, {}, empty, 1).error, /session/);
+
+  const sky130 = invoke(exp, 4, empty, 6);
+  assert.equal(sky130.status, 0);
+  assert.deepEqual(Buffer.from(sky130.out), fs.readFileSync(path.join(
+    __dirname, "../tools/oracle/fixtures/sky130/sky130_fd_sc_hd__nand2_1.gds",
+  )));
+  const skyLib = JSON.parse(dec.decode(invoke(exp, 1, sky130.out).out));
+  assert.deepEqual(skyLib.top_cells, ["sky130_fd_sc_hd__nand2_1"]);
+  const skyIndex = skyLib.cells.findIndex((cell) => cell.name === skyLib.top_cells[0]);
+  const skyFlat = JSON.parse(dec.decode(invoke(exp, 2, sky130.out, skyIndex).out));
+  assert.ok(skyFlat.ok && skyFlat.polygons.length > 0);
+
   console.log(
     `[smoke_test] ${label}: ALL PASS (RingOsc=0 DRC/7 nets/10 MOS, SRAM=189 polys/0 DRC/68 MOS, NAND2=0 DRC/5 nets/4 MOS, Defects=6 DRC, REAL8=${rec3.units_real8.user_unit.hex}, SVG=${svgRes.out.length}B)`
   );

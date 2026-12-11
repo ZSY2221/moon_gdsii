@@ -1218,42 +1218,50 @@ fn write_netlist_json(sb : StringBuilder, nl : @gdsii.NetlistReport) -> Unit {
     if i > 0 {
       sb.write_char(',')
     }
-    sb.write_string("{\"id\":")
-    sb.write_string(net.id.to_string())
-    sb.write_string(",\"name\":")
-    write_json_str(sb, net.name)
-    sb.write_string(",\"labels\":[")
-    for j, lbl in net.labels {
-      if j > 0 {
-        sb.write_char(',')
-      }
-      write_json_str(sb, lbl)
-    }
-    sb.write_string("],\"poly_indices\":[")
-    for j, pidx in net.poly_indices {
-      if j > 0 {
-        sb.write_char(',')
-      }
-      sb.write_string(pidx.to_string())
-    }
-    sb.write_string("],\"layers\":[")
-    for j, pair in net.layers {
-      if j > 0 {
-        sb.write_char(',')
-      }
-      sb.write_char('[')
-      sb.write_string(pair.0.to_string())
-      sb.write_char(',')
-      sb.write_string(pair.1.to_string())
-      sb.write_char(']')
-    }
-    sb.write_string("],\"via_count\":")
-    sb.write_string(net.via_count.to_string())
-    sb.write_string(",\"bbox\":")
-    write_bbox_json(sb, Some(net.bbox))
-    sb.write_char('}')
+    write_extracted_net_json(sb, net)
   }
   sb.write_string("]}")
+}
+
+///|
+fn write_extracted_net_json(
+  sb : StringBuilder,
+  net : @gdsii.ExtractedNet,
+) -> Unit {
+  sb.write_string("{\"id\":")
+  sb.write_string(net.id.to_string())
+  sb.write_string(",\"name\":")
+  write_json_str(sb, net.name)
+  sb.write_string(",\"labels\":[")
+  for j, lbl in net.labels {
+    if j > 0 {
+      sb.write_char(',')
+    }
+    write_json_str(sb, lbl)
+  }
+  sb.write_string("],\"poly_indices\":[")
+  for j, pidx in net.poly_indices {
+    if j > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string(pidx.to_string())
+  }
+  sb.write_string("],\"layers\":[")
+  for j, pair in net.layers {
+    if j > 0 {
+      sb.write_char(',')
+    }
+    sb.write_char('[')
+    sb.write_string(pair.0.to_string())
+    sb.write_char(',')
+    sb.write_string(pair.1.to_string())
+    sb.write_char(']')
+  }
+  sb.write_string("],\"via_count\":")
+  sb.write_string(net.via_count.to_string())
+  sb.write_string(",\"bbox\":")
+  write_bbox_json(sb, Some(net.bbox))
+  sb.write_char('}')
 }
 
 ///|
@@ -1377,7 +1385,19 @@ fn run_region_command(raw : Bytes) -> Int32 raise Error {
     _ => raise @gdsii.InvalidGeometry("Unknown region operation")
   }
   let sb = StringBuilder::StringBuilder(capacity=1024)
-  sb.write_string("{\"ok\":true,\"regions\":[")
+  sb.write_string("{\"ok\":true,\"regions\":")
+  write_regions_json(sb, regions)
+  sb.write_char('}')
+  set_out_str(sb.to_string())
+  0
+}
+
+///|
+fn write_regions_json(
+  sb : StringBuilder,
+  regions : Array[@gdsii.Region],
+) -> Unit {
+  sb.write_char('[')
   for i, region in regions {
     if i > 0 {
       sb.write_char(',')
@@ -1393,9 +1413,7 @@ fn run_region_command(raw : Bytes) -> Int32 raise Error {
     }
     sb.write_string("]}")
   }
-  sb.write_string("]}")
-  set_out_str(sb.to_string())
-  0
+  sb.write_char(']')
 }
 
 ///|
@@ -1413,7 +1431,7 @@ fn err_json(msg : String) -> Int32 {
 /// - `cmd == 1`: decode `.gds` in `in_bytes` -> JSON summary + cells + DAG + audit
 /// - `cmd == 2`: flatten cell `arg0` (max_depth=`arg1`, allow_dangling/break_cycles=`arg2 != 0`) -> JSON
 /// - `cmd == 3`: encode JSON library in `in_bytes` -> raw `.gds` bytes
-/// - `cmd == 4`: generate built-in IC sample (`arg0` = 0: NAND2, 1: SRAM4x4, 2: Defects, 3: RingOsc, 4: INV, 5: 6T SRAM) -> `.gds`
+/// - `cmd == 4`: generate built-in IC sample (`arg0` = 0: NAND2, 1: SRAM4x4, 2: Defects, 3: RingOsc, 4: INV, 5: 6T SRAM, 6: SKY130 HD NAND2) -> `.gds`
 /// - `cmd == 5`: re-export filtered/flattened `.gds` (`[4B json_len][json][gds_bytes]`) -> `.gds`
 /// - `cmd == 6`: `audit_bytes(in_bytes, grid_dbu=arg0)` -> JSON `AuditReport`
 /// - `cmd == 7`: `analyze_density` for cell index `arg0` (`tile_cols=arg1`, `tile_rows=arg2`) -> JSON
@@ -1427,6 +1445,8 @@ fn err_json(msg : String) -> Int32 {
 /// - Command 15 clears that session. Add 100 to analysis and export command IDs
 ///   to reuse it. Existing commands continue to take explicit bytes.
 /// - Command 16 accepts explicit regions with holes and returns Boolean or sizing results.
+/// - Commands 17–20 accept framed layout options and return SPICE, LVS, derived
+///   layers, and directional enclosure plus isolation candidates respectively.
 #export_name("run_cmd")
 pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
   let raw = Bytes::from_array(in_bytes)
@@ -1531,6 +1551,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
           3 => @gdsii.encode_library(@gdsii.sample_ring_oscillator())
           4 => @gdsii.encode_library(@gdsii.sample_cmos_inv())
           5 => @gdsii.encode_library(@gdsii.sample_spice_sram_4x4())
+          6 => sky130_nand2_bytes()
           _ => raise @gdsii.InvalidGeometry("Unknown sample index")
         },
       ) catch {
@@ -1889,6 +1910,10 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
       }
     }
     16 => run_region_command(raw) catch { e => err_json(e.to_string()) }
+    17 | 18 | 19 | 20 =>
+      run_analysis_command(cmd, raw, use_retained, arg0) catch {
+        e => err_json(e.to_string())
+      }
     _ => err_json("Unknown bridge command " + cmd.to_string())
   }
 }

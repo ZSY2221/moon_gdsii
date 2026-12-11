@@ -166,6 +166,9 @@ def compare_layout(bridge, name, a, b, grow, shrink, precision, area_limit):
         row, _ = compare_geometry(
             bridge, f"{name}/{op}/{distance:g}", a, b, op, distance, precision, expected, area_limit,
         )
+        if name == "long_trace/45deg" and op == "offset" and distance > 0:
+            # A one-step disagreement on the short edge adds a long sliver.
+            assert row[1] < 1.0e-8 and row[2] == 0.0, (precision, row)
         yield row
 
 

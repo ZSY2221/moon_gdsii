@@ -24,6 +24,17 @@ atofeisel.go — Copyright 2020 The Go Authors. All rights reserved.
 pow10tab.go — Copyright 2025 The Go Authors. All rights reserved.
 Copyright (c) 2009 The Go Authors. All rights reserved.
 
+SkyWater SKY130 high-density standard-cell layout (Apache-2.0)
+--------------------------------------------------------------
+The unmodified sky130_fd_sc_hd__nand2_1.gds sample is embedded in the
+distributed engines as built-in layout 6. The repository also carries
+the unmodified NAND2 and INV samples under tools/oracle/fixtures/sky130/.
+Source https://github.com/fossi-foundation/skywater-pdk-libs-sky130_fd_sc_hd/tree/9cb2d7cb8ed4619094263614039a61b6b2d22a88
+NAND2 source https://github.com/fossi-foundation/skywater-pdk-libs-sky130_fd_sc_hd/blob/9cb2d7cb8ed4619094263614039a61b6b2d22a88/cells/nand2/sky130_fd_sc_hd__nand2_1.gds
+NAND2 SHA-256 4e7fa6255df901f59151791d6e8ff4c421b63c1ea3822d6d5d25b48221782a3a
+The Apache License, Version 2.0 below also applies to these layouts. The
+upstream license copy and provenance accompany the two oracle fixtures.
+
 MoonBit core LICENSE (verbatim)
 ===============================
 

@@ -763,7 +763,7 @@ def run_suite_e(bridge: BridgeClient):
     return summary
 
 
-def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g):
+def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g, cap_metrics):
     max_uu = max(max(r[1]["wasm-gc"]["uu_err"], r[1]["js"]["uu_err"]) for r in rows_a)
     max_bb_exact = max(
         max(r[1]["wasm-gc"]["bbox_err_dbu"], r[1]["js"]["bbox_err_dbu"])
@@ -863,7 +863,14 @@ def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g):
             f"| {label} | {precision:.7g} | {len(rows)} | {worst_area[1]:.6g}"
             f" (`{worst_area[0]}`) | {worst_symmetric[2]:.6g} (`{worst_symmetric[0]}`) |"
         )
+    trace = {
+        precision: next(row for row in rows if row[0] == "long_trace/45deg/offset/0.0207")
+        for label, precision, rows in rows_f if label.startswith("Stress")
+    }
+    coarse, fine = trace[1e-6], trace[1e-7]
     lines += [
+        "",
+        f"For the 45° long trace grown by 0.0207 DBU, normalizing the input with the standalone Boolean lattice before translating the offset computation removed a one-grid-step displacement of one corner. At 1e-6 DBU the area delta fell from 0.00144799 to {coarse[1]:.3g} DBU² and symmetric difference is {coarse[2]:g} DBU². At 1e-7 DBU the corresponding results are {fine[1]:.3g} and {fine[2]:g} DBU². The comparison is to gdstk on the requested grid.",
         "",
         "Stress layouts cover an acute bevel, faceted circular contours, 20 regularly spaced holes, a 65,536:1 strip and a narrow neck. The subtractive and additive mask chains run each stage on the preceding result in both implementations.",
         "",
@@ -874,15 +881,18 @@ def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g):
         "| Fixture | Cells | Maximum relative flattened area delta |",
         "| --- | ---: | ---: |",
     ]
+    moon_n, ref_n, moon_area, ref_area, remaining = cap_metrics
     for name, cells, error in rows_g:
         lines.append(f"| `{name}` | {cells} | {error:.3e} |")
     lines += [
         "",
         "The two [pinned SKY130 fixtures](../tools/oracle/fixtures/sky130/SOURCE.md) are byte-verified before testing. The generated layout adds a mirrored, 17° AREF beneath SREFs, PATH cap types 0/1/2/4, GDS properties and coordinates near the signed INT4 limits. The stream comparison retains the original hierarchy through MoonBit re-encoding and checks gdstk's expanded AREF placements to within 0.501 DBU per axis.",
         "",
+        f"The generated fixture's area residual occurs on round-cap layer (69, 20). Per instance, MoonBit uses {moon_n} chords per semicircle and yields {moon_area:.12f} µm². gdstk uses {ref_n} chords and yields {ref_area:.12f} µm². Both match the polygonal formula body area + n r² sin(π/n) with r = 0.375 µm. The maximum relative delta across the other layers was {remaining:.3e} after both round trips.",
+        "",
         "## Three-backend stream safety",
         "",
-        "The core tests in stream_safety_test.mbt check 50 explicit error cases and every strict prefix of the encoded INV fixture. They feed input one byte at a time and cover truncated headers and bodies, invalid record lengths and data types, misaligned REAL8, invalid UNITS and a 1,200-cell cycle. They also verify record offsets across queued split chunks and trailing tape padding. The stream decoder returns typed GdsError variants, and strict flattening detects CyclicReference.",
+        "The core tests in stream_safety_test.mbt check split positions around the batched BOUNDARY decoder, 50 explicit error cases, and every strict prefix of the encoded INV fixture. They feed input one byte at a time and cover truncated headers and bodies, invalid record lengths and data types, misaligned REAL8, invalid UNITS and a 1,200-cell cycle. They also verify record offsets across queued split chunks and trailing tape padding. The stream decoder returns typed GdsError variants, and strict flattening detects CyclicReference.",
         "",
         "## Reproduction",
         "",
@@ -890,7 +900,7 @@ def write_report(path, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g):
         "python -m pip install -r tools/oracle/requirements.txt",
         "python -W error::RuntimeWarning tools/oracle/oracle_runner.py --write-report",
         "for target in wasm-gc js native; do",
-        '  moon test --deny-warn --target "$target" stream_safety_test.mbt',
+        '  moon test --deny-warn --target "$target" --package ZSY2221/gdsii --file stream_safety_test.mbt',
         "done",
         "```",
     ]
@@ -914,11 +924,11 @@ def main():
         rows_d = run_suite_d(bridge)
         rows_e = run_suite_e(bridge)
         rows_f = run_geometry_checks(bridge)
-        rows_g = run_pdk_suite(bridge)
+        rows_g, cap_metrics = run_pdk_suite(bridge)
     finally:
         bridge.close()
     if args.write_report:
-        write_report(REPORT_MD, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g)
+        write_report(REPORT_MD, rows_a, rows_b, rows_c, rows_d, rows_e, rows_f, rows_g, cap_metrics)
         print(f"Report written to {REPORT_MD.relative_to(ROOT)}")
     geometry_count = sum(len(rows) for _, _, rows in rows_f)
     print(f"ORACLE PASS: SuiteA={len(rows_a)}, SuiteB={len(rows_b)}, SuiteC={len(rows_c)}, SuiteD={len(rows_d)}, SuiteE={len(rows_e)}, SuiteF={geometry_count}, SuiteG={len(rows_g)}, gdstk={gdstk.__version__}")

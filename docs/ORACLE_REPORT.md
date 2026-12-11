@@ -1,7 +1,7 @@
 # Bidirectional Cross-Validation Report (`ZSY2221/gdsii` vs Python `gdstk`)
 
-- **Date**: `2026-12-10 14:49:32 UTC`
-- **Module version**: `0.2.1`
+- **Date**: `2026-12-11 02:05:23 UTC`
+- **Module version**: `0.3.0`
 - **External Oracle**: `gdstk 1.0.2` (Python 3.12.12)
 - **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)
 - **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 5/5, Suite C: 16/16, Suite D: 8/8, Suite E: 8/8, Suite F: 1231/1231, Suite G: 3/3)
@@ -97,9 +97,11 @@ The matched run keeps the 84 original layout pairs and 504 operations from 0.2.0
 | --- | ---: | ---: | ---: | ---: |
 | Original layouts | 1e-06 | 504 | 3.09784e-05 (`hole/17deg/offset/2`) | 3.52127e-05 (`hole/17deg/offset/2`) |
 | Original layouts | 1e-07 | 504 | 1.61253e-06 (`hole/scaled_mirror/offset/2`) | 1.61253e-06 (`hole/scaled_mirror/offset/2`) |
-| Stress layouts and chains | 1e-06 | 108 | 0.00144799 (`long_trace/45deg/offset/0.0207`) | 0.00144799 (`long_trace/45deg/offset/0.0207`) |
+| Stress layouts and chains | 1e-06 | 108 | 5.65199e-05 (`mask_chain/scaled_mirror/6/offset`) | 6.37695e-05 (`mask_chain/scaled_mirror/6/offset`) |
 | Stress layouts and chains | 1e-07 | 108 | 2.24263e-06 (`acute_bevel/scaled_mirror/offset/0.4`) | 2.8958e-06 (`mask_chain/scaled_mirror/5/offset`) |
 | INT4-adjacent translation | 2.384186e-07 | 7 | 0 (`translated_single/or/0`) | 0 (`translated_single/or/0`) |
+
+For the 45° long trace grown by 0.0207 DBU, normalizing the input with the standalone Boolean lattice before translating the offset computation removed a one-grid-step displacement of one corner. At 1e-6 DBU the area delta fell from 0.00144799 to 3.11e-10 DBU² and symmetric difference is 0 DBU². At 1e-7 DBU the corresponding results are 6.2e-10 and 0 DBU². The comparison is to gdstk on the requested grid.
 
 Stress layouts cover an acute bevel, faceted circular contours, 20 regularly spaced holes, a 65,536:1 strip and a narrow neck. The subtractive and additive mask chains run each stage on the preceding result in both implementations.
 
@@ -115,9 +117,11 @@ MoonBit targets return identical contour data. For standard and stress layouts, 
 
 The two [pinned SKY130 fixtures](../tools/oracle/fixtures/sky130/SOURCE.md) are byte-verified before testing. The generated layout adds a mirrored, 17° AREF beneath SREFs, PATH cap types 0/1/2/4, GDS properties and coordinates near the signed INT4 limits. The stream comparison retains the original hierarchy through MoonBit re-encoding and checks gdstk's expanded AREF placements to within 0.501 DBU per axis.
 
+The generated fixture's area residual occurs on round-cap layer (69, 20). Per instance, MoonBit uses 16 chords per semicircle and yields 7.938953224536 µm². gdstk uses 22 chords and yields 7.940286530908 µm². Both match the polygonal formula body area + n r² sin(π/n) with r = 0.375 µm. The maximum relative delta across the other layers was 7.285e-15 after both round trips.
+
 ## Three-backend stream safety
 
-The core tests in stream_safety_test.mbt check 50 explicit error cases and every strict prefix of the encoded INV fixture. They feed input one byte at a time and cover truncated headers and bodies, invalid record lengths and data types, misaligned REAL8, invalid UNITS and a 1,200-cell cycle. They also verify record offsets across queued split chunks and trailing tape padding. The stream decoder returns typed GdsError variants, and strict flattening detects CyclicReference.
+The core tests in stream_safety_test.mbt check split positions around the batched BOUNDARY decoder, 50 explicit error cases, and every strict prefix of the encoded INV fixture. They feed input one byte at a time and cover truncated headers and bodies, invalid record lengths and data types, misaligned REAL8, invalid UNITS and a 1,200-cell cycle. They also verify record offsets across queued split chunks and trailing tape padding. The stream decoder returns typed GdsError variants, and strict flattening detects CyclicReference.
 
 ## Reproduction
 
@@ -125,6 +129,6 @@ The core tests in stream_safety_test.mbt check 50 explicit error cases and every
 python -m pip install -r tools/oracle/requirements.txt
 python -W error::RuntimeWarning tools/oracle/oracle_runner.py --write-report
 for target in wasm-gc js native; do
-  moon test --deny-warn --target "$target" stream_safety_test.mbt
+  moon test --deny-warn --target "$target" --package ZSY2221/gdsii --file stream_safety_test.mbt
 done
 ```

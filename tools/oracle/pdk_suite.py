@@ -128,11 +128,43 @@ def flat_comparison(moon, library, top):
     extracted = sorted((t["text"], t["layer"], t["texttype"], t["x"], t["y"]) for t in moon["texts"])
     for expected, observed in zip(labels, extracted, strict=True):
         assert expected[:3] == observed[:3] and math.dist(expected[3:], observed[3:]) < 2.0e-6
-    return area_error
+    caps = None
+    if top.name == "TOP_PDK_STYLE":
+        key = (69, 20)
+        round_paths = [path for path in flat.paths if path.ends == ("round",)]
+        reference = [poly for poly in polygons if (poly.layer, poly.datatype) == key]
+        observed = [poly["points"] for poly in moon["polygons"]
+                    if (poly["layer"], poly["datatype"]) == key]
+        assert len(round_paths) == len(reference) == len(observed) == 12
+
+        def chord_counts(vertices):
+            # Each semicircle with n chords contributes n + 1 vertices.
+            return (vertices - 2) // 2
+
+        moon_segments = {chord_counts(len(pts) - (pts[0] == pts[-1])) for pts in observed}
+        reference_segments = {chord_counts(len(poly.points)) for poly in reference}
+        moon_n, = moon_segments
+        reference_n, = reference_segments
+        assert moon_n == 16
+        path = round_paths[0]
+        length = math.dist(*path.spine())
+        width = float(path.widths()[0, 0])
+        radius = width / 2
+        body = length * width
+        moon_area = actual[key] * dbu**2 / len(observed)
+        gdstk_area = areas[key] * dbu**2 / len(reference)
+        for measured, n in ((moon_area, moon_n), (gdstk_area, reference_n)):
+            assert math.isclose(measured, body + n * radius**2 * math.sin(math.pi / n),
+                                rel_tol=1e-12), (top.name, measured, n)
+        exact_error = max(abs(actual[k] - value) / value
+                          for k, value in areas.items() if k != key)
+        caps = (moon_n, reference_n, moon_area, gdstk_area, exact_error)
+    return area_error, caps
 
 
 def run_pdk_suite(bridge):
     rows = []
+    cap_samples = []
     with tempfile.TemporaryDirectory(prefix="gdsii-pdk-") as temporary:
         directory = Path(temporary)
         generated = directory / "pdk_style.gds"
@@ -161,7 +193,10 @@ def run_pdk_suite(bridge):
                 assert set(cells) == set(reference)
                 status, result = bridge.call(engine, 2, data, arg0=idx, arg1=-1)
                 assert status == 0, (file.name, engine, result)
-                error = max(error, flat_comparison(json.loads(result), lib, top))
+                flat_error, caps = flat_comparison(json.loads(result), lib, top)
+                error = max(error, flat_error)
+                if caps:
+                    cap_samples.append(caps)
                 status, raw = bridge.call(engine, 5, payload)
                 assert status == 0, (file.name, engine, raw)
                 if prior is not None:
@@ -184,7 +219,13 @@ def run_pdk_suite(bridge):
                 assert set(reloaded) == set(cells)
                 status, flat = bridge.call(engine, 2, returned, arg0=reloaded.index(top.name), arg1=-1)
                 assert status == 0, (file.name, engine, flat)
-                error = max(error, flat_comparison(json.loads(flat), returned_lib, returned_top))
+                flat_error, caps = flat_comparison(json.loads(flat), returned_lib, returned_top)
+                error = max(error, flat_error)
+                if caps:
+                    cap_samples.append(caps)
             rows.append((file.stem, len(lib.cells), error))
     assert len(rows) == 3
-    return rows
+    assert len(cap_samples) == 4
+    moon_n, reference_n, moon_area, gdstk_area, _ = cap_samples[0]
+    remaining = max(metrics[-1] for metrics in cap_samples)
+    return rows, (moon_n, reference_n, moon_area, gdstk_area, remaining)

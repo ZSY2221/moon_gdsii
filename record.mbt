@@ -549,6 +549,47 @@ fn StreamScanner::consume(
 }
 
 ///|
+/// Reads the common BOUNDARY/LAYER/DATATYPE/XY/ENDEL form within one
+/// chunk. Records with metadata, split XY or malformed framing go
+/// through the general decoder with its existing diagnostics.
+fn StreamScanner::next_plain_boundary(
+  self : StreamScanner,
+) -> Boundary? raise GdsError {
+  if self.remaining < 32L {
+    return None
+  }
+  let chunk = self.chunks[0]
+  let start = self.pos
+  let available = chunk.length() - start
+  // Packed big-endian headers include the record length, type and datatype.
+  if available < 32 ||
+    read_int32_be_view(chunk, start) != 0x00040800 ||
+    read_int32_be_view(chunk, start + 4) != 0x00060d02 ||
+    read_int32_be_view(chunk, start + 10) != 0x00060e02 ||
+    read_uint16_be_view(chunk, start + 18) != 0x1003 {
+    return None
+  }
+  let xy = read_uint16_be_view(chunk, start + 16)
+  if xy < 12 ||
+    (xy - 4) % 8 != 0 ||
+    available < xy + 20 ||
+    read_int32_be_view(chunk, start + 16 + xy) != 0x00041100 {
+    return None
+  }
+  let layer = read_int16_be_view(chunk, start + 8)
+  let datatype = read_int16_be_view(chunk, start + 14)
+  let points = Array::makei((xy - 4) / 8, fn(i) {
+    let offset = start + 20 + i * 8
+    Point::new(
+      read_int32_be_view(chunk, offset),
+      read_int32_be_view(chunk, offset + 4),
+    )
+  })
+  self.consume(xy + 20)
+  Some(Boundary::new(layer, datatype, points))
+}
+
+///|
 /// Returns a complete record when enough bytes are buffered. Trailing zero
 /// padding words following ENDLIB are ignored.
 pub fn StreamScanner::next_record(

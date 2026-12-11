@@ -53,7 +53,7 @@ def gdstk_timings(data, stream, expected_shapes):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", default="c03cce6", help="commit to compare against")
+    parser.add_argument("--baseline", default="8b2620f", help="commit to compare against")
     fixture = parser.add_mutually_exclusive_group()
     fixture.add_argument("--large", dest="mode", action="store_const", const="large",
                          help="12x12 instead of 8x8")
@@ -63,9 +63,21 @@ def main():
                          help="65,536 explicit boundary elements")
     parser.set_defaults(mode="standard")
     parser.add_argument("--skip-gdstk", action="store_true")
+    parser.add_argument("--drc-only", action="store_true", help="time only DRC and compare full DRC reports")
+    parser.add_argument("--defects", action="store_true", help="add width, spacing and enclosure faults")
+    parser.add_argument("--verify-only", action="store_true", help="compare DRC reports without timing them")
     config = parser.parse_args()
     args = [] if config.mode == "standard" else [f"--{config.mode}"]
     stream = config.mode == "stream"
+    drc_only = config.drc_only or config.verify_only or config.defects
+    if stream and drc_only:
+        parser.error("DRC options require an array fixture")
+    if drc_only:
+        args.append("--drc-only")
+    if config.defects:
+        args.append("--defects")
+    if config.verify_only:
+        args.append("--verify-only")
     with tempfile.TemporaryDirectory(prefix="gdsii-before-") as temporary:
         base = Path(temporary)
         archive = subprocess.check_output(
@@ -87,12 +99,16 @@ def main():
     counts = ("boundaries", "bytes", "records") if stream else (
         "polygons", "bytes", "violations", "nets", "gates",
     )
+    if drc_only:
+        counts = ("polygons", "bytes", "violations")
     reference = {field: before["native"][field] for field in counts}
     median = {}
     for target in TARGETS:
         for report in (before[target], after[target]):
             if any(report[field] != reference[field] for field in counts):
                 raise RuntimeError(f"Different analysis counts for {target}: {report}")
+        if drc_only and before[target]["drc_report"] != after[target]["drc_report"]:
+            raise RuntimeError(f"DRC report differs for {target}")
         median[target] = {}
         for old, new in zip(before[target]["timings"], after[target]["timings"], strict=True):
             if old["name"] != new["name"]:

@@ -432,7 +432,6 @@ fn bbox_gap(a : BBox, b : BBox) -> (Double, BBox) {
 priv struct MergedDrcItem {
   points : Array[PointF]
   bbox : BBox
-  orig_indices : Array[Int32]
   rectangle : Bool
   snappable : Bool
 }
@@ -634,24 +633,36 @@ pub fn check_drc(
   ] = Map([])
   for key, raws in raw_by_layer {
     let raw_pts : Array[Array[PointF]] = raws.map(fn(r) { r.1 })
-    let sources = SpatialIndex::new(raws.mapi(fn(i, r) { (i, r.2) }))
     let merged_pts = union_layer_f(raw_pts)
     let items : Array[MergedDrcItem] = Array(capacity=merged_pts.length())
     let indexed : Array[(Int32, BBox)] = []
     for mp in merged_pts {
       if BBox::from_points(mp) is Some(mbb) {
-        let origs = sources.query(mbb, pad=1.0e-4).map(fn(i) { raws[i].0 })
         indexed.push((items.length(), mbb))
         items.push({
           points: mp,
           bbox: mbb,
-          orig_indices: origs,
           rectangle: is_axis_rect_pts(mp, mbb),
           snappable: try_snap_orth_points(mp) is Some(_),
         })
       }
     }
     merged_by_layer[key] = (items, SpatialIndex::new(indexed))
+  }
+  // Provenance is only needed for reported violations. Build each source
+  // index on demand, preserving flattened polygon order within a layer.
+  let source_indices : Map[(Int32, Int32), SpatialIndex] = Map([])
+  fn original_indices(key : (Int32, Int32), bounds : BBox) -> Array[Int32] {
+    guard raw_by_layer.get(key) is Some(raws) else { return [] }
+    let sources = match source_indices.get(key) {
+      Some(index) => index
+      None => {
+        let index = SpatialIndex::new(raws.map(fn(r) { (r.0, r.2) }))
+        source_indices[key] = index
+        index
+      }
+    }
+    sources.query(bounds, pad=1.0e-4)
   }
   let violations : Array[DrcViolation] = []
   let mut work = 0
@@ -692,7 +703,7 @@ pub fn check_drc(
               measured_dbu: w,
               threshold_dbu: rule.threshold_dbu,
               bbox: item.bbox,
-              poly_indices: item.orig_indices,
+              poly_indices: original_indices(key, item.bbox),
               message: rule.rule_name +
               ": width " +
               w.round().to_int().to_string() +
@@ -721,8 +732,8 @@ pub fn check_drc(
               poly_edge_distance(item_a.points, item_b.points, thresh, spend)
             }
             if gap > 1.0e-6 && gap < thresh - 1.0e-6 {
-              let combined_idx : Array[Int32] = item_a.orig_indices.copy()
-              for oi in item_b.orig_indices {
+              let combined_idx = original_indices(key, item_a.bbox)
+              for oi in original_indices(key, item_b.bbox) {
                 if !combined_idx.contains(oi) {
                   combined_idx.push(oi)
                 }
@@ -844,7 +855,7 @@ pub fn check_drc(
               measured_dbu: measured,
               threshold_dbu: rule.threshold_dbu,
               bbox: vb,
-              poly_indices: item.orig_indices,
+              poly_indices: original_indices(key, item.bbox),
               message: rule.rule_name +
               ": " +
               check +

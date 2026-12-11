@@ -1,6 +1,7 @@
 import {
   "ZSY2221/gdsii",
   "moonbitlang/core/bench",
+  "moonbitlang/core/debug",
   "moonbitlang/core/env",
 }
 

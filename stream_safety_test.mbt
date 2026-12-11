@@ -187,3 +187,39 @@ test "queued scanner reads split records from sliced chunks with absolute offset
   assert_eq(scanner.next_record(), None)
   scanner.finish()
 }
+
+///|
+test "plain BOUNDARY batch decoding agrees with bytewise decoding at every split" {
+  let simple : @gdsii.GdsElement = Boundary(
+    @gdsii.Boundary::rect(32767, 2, -2000000000, -41, -200000001, 41),
+  )
+  let metadata : @gdsii.GdsElement = Boundary(
+    @gdsii.Boundary::new(
+      9,
+      1,
+      [
+        @gdsii.Point::new(3, 3),
+        @gdsii.Point::new(8, 3),
+        @gdsii.Point::new(4, 9),
+        @gdsii.Point::new(3, 3),
+      ],
+      elflags=Some(1),
+      properties=[@gdsii.Property::new(5, "tag")],
+    ),
+  )
+  let lib = @gdsii.GdsLibrary::new("SPLIT", cells=[
+    @gdsii.GdsCell::new("TEST", elements=[simple, metadata, simple]),
+  ])
+  let bytes = @gdsii.encode_library(lib)
+  let fragmented = Array::makei(bytes.length(), fn(i) {
+    bytes[i:i + 1].to_owned()
+  })
+  let expected = @gdsii.decode_chunks(fragmented)
+  assert_eq(expected.cells[0].elements, [simple, metadata, simple])
+  for i = 0; i <= bytes.length(); i = i + 1 {
+    assert_eq(
+      @gdsii.decode_chunks([bytes[:i].to_owned(), bytes[i:].to_owned()]),
+      expected,
+    )
+  }
+}

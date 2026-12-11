@@ -694,6 +694,12 @@ fn decode_chunks_inner(chunks : Array[Bytes]) -> GdsLibrary raise GdsError {
   for chunk in chunks {
     scanner.feed(chunk[:])
     while true {
+      if machine.state is InCell &&
+        !machine.seen_endlib &&
+        scanner.next_plain_boundary() is Some(boundary) {
+        machine.cur_cell_elements.push(Boundary(boundary))
+        continue
+      }
       match scanner.next_record() {
         Some(rec) => machine.step(rec)
         None => break

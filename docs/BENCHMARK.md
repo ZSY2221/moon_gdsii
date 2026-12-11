@@ -1,6 +1,6 @@
 # GDSII performance
 
-Measured on December 9, 2026 on a Ryzen 9 8945HX with 32 logical CPUs and Ubuntu 22.04.5 LTS under WSL2. Toolchain builds used `moon 0.1.20261207` (454d7df), `moonc v1.0.0-rc2+ca74ebe6d`, GCC 11.4.0 for Native, `moonrun 0.1.20261207` for Wasm-GC, and Linux Node.js 24.23.0 for JS. The reference used `gdstk` 1.0.2 with Python 3.12.12.
+The 0.2.0 and 0.2.1 results were measured on December 9, 2026. The 0.3.0 paired runs were measured on December 11, 2026 on the same Ryzen 9 8945HX with 32 logical CPUs and Ubuntu 22.04.5 LTS under WSL2. Toolchain builds used `moon 0.1.20261207` (454d7df), `moonc v1.0.0-rc2+ca74ebe6d`, GCC 11.4.0 for Native, `moonrun 0.1.20261207` for Wasm-GC, and Linux Node.js 24.23.0 for JS. The reference used `gdstk` 1.0.2 with Python 3.12.12.
 
 ## Hierarchical array scaling
 
@@ -66,6 +66,27 @@ Stream SHA-256 is `729b02e35d79cb3d9140111fd85b16fd1378f253f89011fb97cccf217acaf
 
 The `gdstk` warm-file parse median for the same bytes was 13.93 ms, including file access and Python call overhead.
 
+## 0.3.0 paired results
+
+The release driver builds both trees with the same toolchain, uses `8b2620f` as the 0.2.1 baseline, and reports the median of seven release-mode batches per backend and operation. The stream and array fixture hashes match the earlier tables.
+
+| Backend | 4 MiB decode (ms), 0.2.1 → 0.3.0 | Speedup | 16,992-polygon DRC (ms) | Speedup | 57,112-polygon DRC (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native | 40.17 → 8.89 | 4.52× | 81.56 → 78.87 | 1.03× | 335.87 → 288.10 | 1.17× |
+| Wasm-GC | 56.18 → 16.52 | 3.40× | 72.09 → 70.15 | 1.03× | 332.08 → 314.59 | 1.06× |
+| JS | 67.24 → 27.15 | 2.48× | 142.13 → 133.45 | 1.07× | 583.97 → 518.46 | 1.13× |
+
+The decoder reads contiguous, attribute-free `BOUNDARY` records directly into a preallocated point array. Boundaries with extra records or spanning chunks use the general parser. The two runs measured 4.52–4.54× Native, 2.96–3.40× Wasm-GC, and 1.94–2.48× JS decode speedups on this rectangle-heavy fixture. The statistics-only scan still uses the existing scanner path. The stream warm-file `gdstk` median was 10.92 ms in the tabulated decode run.
+
+The retained DRC change defers mapping violations to source polygon indices until an actual finding. For a clean layer it avoids building the provenance index and querying it for every shape. Both clean arrays and a 57,115-polygon array with injected width, spacing, and enclosure violations produced byte-identical structured DRC reports across versions on each target. A repeat measured 1.09–1.18× on 16,992 polygons, and 1.18× Native, 1.00× Wasm-GC, and 0.93× JS on 57,112 polygons. Only the large-array Native gain reproduced in both runs. The interval-merge trial and the variant that reused Boolean snapping classifications were removed after mixed backend results.
+
+| `gdstk` reference | Warm-file parse (µs) | Flatten (ms) |
+| --- | ---: | ---: |
+| 16,992 MoonBit flat polygons | 12.81 | 1.89 |
+| 57,112 MoonBit flat polygons | 14.17 | 8.53 |
+
+The `gdstk` array rows time parsing and flattening, with PATHs retained. The MoonBit DRC rows include polygonizing PATHs, layer merging, and checking rules.
+
 ## Fixed ring-oscillator baseline
 
 The 2,346-byte two-cell fixture flattens to 118 MoonBit polygons. The same fixture flattens to 100 polygons and 18 paths in `gdstk`. Its SHA-256 is `f08c329e383af17dd90f92515aa9dffc291f81923b5c20b92d9f478f4b082500`. MoonBit timings use medians from 25 calibrated batches. Parsing starts from memory, flattening starts from a decoded library, and Boolean OR uses Metal1 and Metal2. The DRC and Metal1 4×4 CMP measurements include hierarchy expansion. The `gdstk` enclosure reference expands Via1 by 30 DBU and differences against Metal1 and Metal2 on pre-flattened polygons. Its CMP reference unions Metal1 and clips 16 windows. The `gdstk` Boolean, enclosure, and CMP references use the flattened polygon objects, with retained PATH objects outside those timings.
@@ -88,6 +109,10 @@ tools/oracle/venv/bin/python tools/bench/scale.py --baseline 2ad48ea
 tools/oracle/venv/bin/python tools/bench/scale.py --baseline 2ad48ea --large
 tools/oracle/venv/bin/python tools/bench/scale.py --baseline c03cce6 --stress
 tools/oracle/venv/bin/python tools/bench/scale.py --baseline c03cce6 --stream
+tools/oracle/venv/bin/python tools/bench/scale.py --baseline 8b2620f --stream
+tools/oracle/venv/bin/python tools/bench/scale.py --baseline 8b2620f --large --drc-only
+tools/oracle/venv/bin/python tools/bench/scale.py --baseline 8b2620f --stress --drc-only
+tools/oracle/venv/bin/python tools/bench/scale.py --baseline 8b2620f --stress --defects --drc-only --verify-only --skip-gdstk
 tools/oracle/venv/bin/python tools/bench/run.py
 ```
 

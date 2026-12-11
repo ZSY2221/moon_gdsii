@@ -1,7 +1,7 @@
 ///|
-fn array_fixture(side : Int32) -> @gdsii.GdsLibrary {
+fn array_fixture(side : Int32, defects : Bool) -> @gdsii.GdsLibrary {
   let ring = @gdsii.sample_ring_oscillator()
-  let top = @gdsii.GdsCell::new("ARRAY", elements=[
+  let elements : Array[@gdsii.GdsElement] = [
     @gdsii.Aref(
       @gdsii.Aref::new(
         "RING_OSC_5_TOP",
@@ -12,9 +12,20 @@ fn array_fixture(side : Int32) -> @gdsii.GdsLibrary {
         @gdsii.Point::new(0, 10_000 * side),
       ),
     ),
-  ])
+  ]
+  if defects {
+    elements.push(
+      Boundary(@gdsii.Boundary::rect(7, 0, -5000, -5000, -4960, -4600)),
+    )
+    elements.push(
+      Boundary(@gdsii.Boundary::rect(7, 0, -4920, -5000, -4700, -4600)),
+    )
+    elements.push(
+      Boundary(@gdsii.Boundary::rect(6, 0, -7000, -7000, -6900, -6900)),
+    )
+  }
   let cells = ring.cells.copy()
-  cells.push(top)
+  cells.push(@gdsii.GdsCell::new("ARRAY", elements~))
   @gdsii.GdsLibrary::new("BENCH_ARRAY", cells~)
 }
 
@@ -96,7 +107,10 @@ fn run() -> Unit raise @gdsii.GdsError {
   } else {
     8
   }
-  let lib = array_fixture(side)
+  let drc_only = args.contains("--drc-only")
+  let defects = args.contains("--defects")
+  let verify_only = args.contains("--verify-only")
+  let lib = array_fixture(side, defects)
   let bytes = @gdsii.encode_library(lib)
   if emit_fixture {
     println(hex(bytes))
@@ -105,6 +119,22 @@ fn run() -> Unit raise @gdsii.GdsError {
   let decoded = @gdsii.decode_bytes(bytes)
   let flat = @gdsii.flatten_cell(decoded, "ARRAY")
   let drc = @gdsii.check_drc(decoded, "ARRAY")
+  if defects && drc.violations.is_empty() {
+    abort("defect fixture produced no violations")
+  }
+  if drc_only {
+    let drc_report = Json::string(@debug.to_string(drc)).stringify()
+    let b = @bench.Bench()
+    if !verify_only {
+      b.bench(name="drc", count=7, () => {
+        b.keep(try! @gdsii.check_drc(decoded, "ARRAY"))
+      })
+    }
+    println(
+      "{\"polygons\":\{flat.polygons.length()},\"bytes\":\{bytes.length()},\"violations\":\{drc.violation_count},\"drc_report\":\{drc_report},\"timings\":\{b.dump_summaries()}}",
+    )
+    return
+  }
   let nets = @gdsii.extract_nets(decoded, "ARRAY")
   let mos = @gdsii.extract_mos_gates(decoded, "ARRAY")
   let b = @bench.Bench()

@@ -21,11 +21,20 @@ const notice = fs.readFileSync(noticePath);
 const noticeName = "THIRD_PARTY_NOTICES.txt";
 const releaseNotice = path.join(web, "engine", noticeName);
 const goSection = "Go LICENSE (verbatim)\n=====================\n\n";
-const goLicense = notice.toString("utf8").split(goSection)[1]?.trimEnd();
+const noticeText = notice.toString("utf8");
+const goLicense = noticeText.split(goSection)[1]?.trimEnd();
 // Digest of the complete Go 1.26.2 LICENSE, with the final newline removed.
 const goDigest = "22975ebe413674bc619428a26e53412013dccffa69e2f27100dbd8d946fde287";
 if (!goLicense || createHash("sha256").update(goLicense).digest("hex") !== goDigest) {
   console.error("THIRD_PARTY_NOTICES.md must contain the complete Go 1.26.2 BSD-3-Clause license.");
+  process.exit(1);
+}
+const skyTitle = "SkyWater SKY130 high-density standard-cell layout (Apache-2.0)";
+const skyBody = noticeText.split(skyTitle)[1]?.split("\n\nMoonBit core LICENSE")[0];
+const skyNotice = skyBody ? (skyTitle + skyBody).trimEnd() : "";
+const skyDigest = "3e65c9cdb2adb4f10d6721c0b5f11977f32ab00b5f2b4fe6cdb4c094d817aee3";
+if (createHash("sha256").update(skyNotice).digest("hex") !== skyDigest) {
+  console.error("THIRD_PARTY_NOTICES.md must contain the complete SKY130 Apache-2.0 attribution.");
   process.exit(1);
 }
 const jsHeader = Buffer.from(
@@ -34,7 +43,7 @@ const jsHeader = Buffer.from(
   "table (BSD-3-Clause), as adapted by MoonBit core.\n" +
   "See THIRD_PARTY_NOTICES.md in the repository or THIRD_PARTY_NOTICES.txt alongside this file.\n\n" +
   "Copyright (c) 2009 The Go Authors. All rights reserved.\n\n" +
-  goLicense + "\n*/\n",
+  goLicense + "\n\n" + skyNotice + "\n*/\n",
 );
 if (mode === "--check") {
   if (!fs.existsSync(releaseNotice) || !notice.equals(fs.readFileSync(releaseNotice))) {
@@ -64,7 +73,7 @@ for (const [backend, extension] of [["wasm-gc", "wasm"], ["js", "js"]]) {
   if (mode === "--check") {
     const committed = fs.readFileSync(tracked);
     if (backend === "js" && !committed.subarray(0, jsHeader.length).equals(jsHeader)) {
-      console.error(filename + " must begin with the complete Go BSD-3-Clause notice.");
+      console.error(filename + " must begin with the complete Go BSD-3-Clause and SKY130 Apache-2.0 notices.");
       process.exit(1);
     }
     if (!output.equals(committed)) {

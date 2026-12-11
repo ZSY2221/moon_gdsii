@@ -126,6 +126,42 @@ def write_lvs_goldens(directory):
     }
     for name, text in decks.items():
         (directory / f"{name} reference.spice").write_text(text, encoding="utf-8")
+    ring_header = ".SUBCKT RING_OSC_5_TOP VDD GND OSC_OUT"
+    ring_calls = [
+        f"X{i + 1} {node} {nodes[(i + 1) % len(nodes)]} VDD GND INV_STAGE"
+        for i, node in enumerate(nodes)
+    ]
+    stage = deck("INV_STAGE", ["IN", "OUT", *supply], inverter("IN", "OUT"))
+    ring_hier = "\n".join([ring_header, stage, *ring_calls, ".ENDS RING_OSC_5_TOP", ""])
+    ring_wrong = ring_hier.replace("W=0.001m", "W=3u")
+    ring_model = ring_hier.replace(" NMOS ", " OTHER_NFET ")
+    sram_pins = [*supply, *(f"{pin}{i}" for i in range(4) for pin in ("WL", "BL", "BLB"))]
+    leaf = [
+        ("q", "qb", "VDD", "VDD", "PMOS", "900n", "200n"),
+        ("q", "qb", "GND", "GND", "NMOS", "1.2u", "200n"),
+        ("qb", "q", "VDD", "VDD", "PMOS", "900n", "200n"),
+        ("qb", "q", "GND", "GND", "NMOS", "1.2u", "200n"),
+        ("q", "WL", "BL", "GND", "NMOS", "650n", "200n"),
+        ("qb", "WL", "BLB", "GND", "NMOS", "650n", "200n"),
+    ]
+    bitcell = deck("BITCELL", [*supply, "WL", "BL", "BLB"], leaf)
+    sram_calls = [
+        f"X{r}_{c} VDD GND WL{r} BL{c} BLB{c} BITCELL"
+        for r in range(4) for c in range(4)
+    ]
+    sram_hier = "\n".join([f".SUBCKT SRAM_4X4_6T {' '.join(sram_pins)}",
+                           bitcell, *sram_calls, ".ENDS SRAM_4X4_6T", ""])
+    for name, text in {
+        "ring hierarchy": ring_hier,
+        "ring hierarchy width": ring_wrong,
+        "ring hierarchy model": ring_model,
+        "sram hierarchy": sram_hier,
+        "sram hierarchy length": sram_hier.replace("W=650n L=200n", "W=650n L=350n"),
+        "sram hierarchy short": sram_hier.replace("X0_0 VDD GND WL0 BL0 BLB0",
+                                                   "X0_0 VDD GND WL0 BL0 EXTRA"),
+        "cyclic hierarchy": ".SUBCKT INV IN OUT VDD GND\nX1 IN OUT VDD GND INV\n.ENDS INV\n",
+    }.items():
+        (directory / f"{name}.spice").write_text(text, encoding="utf-8")
     inv_deck = decks["inverter"]
     (directory / "wide inverter.spice").write_text(inv_deck.replace("W=0.001m", "W=1.25u"),
                                                   encoding="utf-8")
@@ -146,9 +182,30 @@ def write_lvs_faults(directory):
         "kind": "boundary", "layer": 9, "datatype": 0,
         "points": [[850, 2040], [1150, 2040], [1150, 2160], [850, 2160], [850, 2040]],
     }
+    def boundary(layer, x0, y0, x1, y1):
+        return {"kind": "boundary", "layer": layer, "datatype": 0,
+                "points": [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]}
+
+    replaced = {(2, 200, 600), (6, 330, 1030), (6, 1130, 1030),
+                (7, 280, 200), (7, 1080, 980)}
+    retained = [shape for shape in elements if not (
+        shape["kind"] == "boundary" and
+        (shape["layer"], *shape["points"][0]) in replaced
+    )]
+    assert len(elements) - len(retained) == len(replaced)
+    multifinger = [*retained,
+                   boundary(2, 200, 600, 1400, 1000),
+                   boundary(2, 200, 1150, 1400, 1750),
+                   boundary(7, 280, 200, 520, 1580),
+                   boundary(7, 1080, 700, 1320, 3320)]
+    for y in (800, 1500):
+        for x in (400, 1200):
+            multifinger.append(boundary(6, x - 70, y - 70, x + 70, y + 70))
+
     source = directory / "lvs layout.json"
     for fault, shapes in (("open", [element for element in elements if element is not gate_via]),
-                          ("short", [*elements, metal_bridge])):
+                          ("short", [*elements, metal_bridge]),
+                          ("multifinger", multifinger)):
         cell["elements"] = shapes
         source.write_text(json.dumps(spec), encoding="utf-8")
         result = run("node", "tools/oracle/mbt_runner.mjs", "--cmd", "3",
@@ -168,6 +225,41 @@ def check_lvs(cli, directory):
         report = json.loads(result.stdout)
         assert report["ok"] and report["status"] == "Clean" and not report["issues"], report
         assert report["layout_devices"] == report["schematic_devices"] == count, report
+
+    for layout, schematic, count in (("ring oscillator", "ring hierarchy", 10),
+                                      ("SRAM 4x4 6T", "sram hierarchy", 96),
+                                      ("inverter multifinger", "inverter reference", 2)):
+        result = invoke("--json", directory / f"{layout}.gds", directory / f"{schematic}.spice")
+        assert result.returncode == 0, result
+        report = json.loads(result.stdout)
+        assert report["status"] == "Clean" and not report["issues"], report
+        assert report["layout_devices"] == report["schematic_devices"] == count, report
+    separate = invoke("--json", "--no-merge-parallel", directory / "inverter multifinger.gds", golden)
+    assert separate.returncode == 3, separate
+    report = json.loads(separate.stdout)
+    assert report["layout_devices"] == 3 and report["schematic_devices"] == 2, report
+    assert report["issues"][0]["kind"] == "DeviceCount", report
+
+    for layout, schematic, kind, detail in (
+        ("ring oscillator", "ring hierarchy width", "Dimension", "W"),
+        ("ring oscillator", "ring hierarchy model", "ModelMismatch", None),
+        ("SRAM 4x4 6T", "sram hierarchy length", "Dimension", "L"),
+        ("SRAM 4x4 6T", "sram hierarchy short", "Short", None),
+        ("inverter multifinger", "wide inverter", "Dimension", "W"),
+    ):
+        result = invoke("--json", directory / f"{layout}.gds", directory / f"{schematic}.spice")
+        assert result.returncode == 3, result
+        report = json.loads(result.stdout)
+        matched = [issue for issue in report["issues"] if issue["kind"] == kind]
+        assert report["status"] == "Mismatch" and matched, report
+        if detail:
+            assert all(issue["parameter"] == detail for issue in matched), report
+        if layout != "inverter multifinger" and kind in ("Dimension", "ModelMismatch"):
+            assert all(issue["schematic_device"].startswith("X") and "/" in issue["schematic_device"]
+                       for issue in matched), report
+
+    result = invoke("--json", inverter, directory / "cyclic hierarchy.spice")
+    assert result.returncode == 1 and "Cyclic .SUBCKT" in json.loads(result.stdout)["error"], result
 
     explicit = invoke("--cell", "INV", "--schematic-cell", "inv", "--",
                       inverter, directory / "multiple cells.spice")
@@ -210,6 +302,33 @@ def check_lvs(cli, directory):
     assert result.returncode == 0 and "Usage: gds_cli lvs" in result.stdout, result
 
 
+def check_pex(cli, directory):
+    def invoke(*args):
+        return run(*cli, "--", "pex", *map(str, args))
+
+    stream = directory / "inverter.gds"
+    output = directory / "extracted RC.spef"
+    result = invoke("--cell", "INV", "--spef", output, "--json", stream)
+    assert result.returncode == 0, result
+    summary = json.loads(result.stdout)["report"]
+    assert summary["cell_name"] == "INV" and summary["net_count"] == len(summary["nets"]), summary
+    assert sorted(port for net in summary["nets"] for port in net["ports"]) == ["GND", "IN", "OUT", "VDD"]
+    assert not summary["unmodeled_layers"] and not summary["ambiguous_ports"], summary
+    delays = [net["delay_ps"] for net in summary["nets"]]
+    assert delays == sorted(delays, reverse=True) and delays[0] > 0, delays
+    for net in summary["nets"]:
+        assert abs(net["delay_ps"] - (net["series_ohm"] + net["via_ohm"]) *
+                   net["ground_cap_ff"] * 0.001) < 1e-12, net
+    text = output.read_text()
+    assert text.startswith('*SPEF "IEEE 1481-1998"\n*DESIGN "INV"\n'), text
+    assert "*PORTS\n" in text and text.count("*D_NET ") == summary["net_count"], text
+    assert text.count("*CAP\n") == text.count("*RES\n") == text.count("*END\n") == summary["net_count"]
+    plain = invoke(stream)
+    assert plain.returncode == 0 and plain.stdout == text, plain
+    invalid = invoke("--json", "--cell", "ABSENT", stream)
+    assert invalid.returncode == 1 and not json.loads(invalid.stdout)["ok"], invalid
+
+
 def check_target(target, directory):
     cli = ["moon", "-C", "examples/gds_cli", "run", "--deny-warn", "--target", target, "."]
     stream = directory / "ring oscillator.gds"
@@ -227,6 +346,7 @@ def check_target(target, directory):
     assert set(top["netlist"]["isolated_net_ids"]) <= {net["id"] for net in top["netlist"]["nets"]}
     check_enclosure_axis(cli, directory / "axis.gds")
     check_lvs(cli, directory)
+    check_pex(cli, directory)
     result = run(*cli, "--", str(stream))
     assert result.returncode == 0 and "RING_OSC_5_LIB" in result.stdout, result.stderr
     result = run(*cli, "--", "--json", str(directory / "absent.gds"))
@@ -255,14 +375,14 @@ def check_target(target, directory):
         assert analysis["geometry"]["bbox_area_um2"] > 0
         assert all(layer["union_area_um2"] > 0 for layer in analysis["geometry"]["layers"])
     print(f"{target}: GDS text/JSON, directional enclosure and isolated nets, 2 SKY130 layouts, "
-          "malformed input, 112 MOS in four SPICE decks, and LVS verified")
+          "malformed input, 112 MOS in four SPICE decks, hierarchical and multi-finger LVS, and PEX/SPEF verified")
 
 
 def main():
     if not __debug__:
         raise SystemExit("CLI regression requires assertions enabled.")
     parser = argparse.ArgumentParser()
-    parser.add_argument("--targets", nargs="+", default=("wasm-gc", "js"),
+    parser.add_argument("--targets", nargs="+", default=("wasm-gc", "js", "native"),
                         choices=("wasm-gc", "js", "native"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="moon-gdsii-cli-") as temp:

@@ -3,6 +3,8 @@ priv struct DrcBody {
   polygons : Array[FlatPolygon]
   bounds : BBox?
   cost : FlattenWork
+  indices : Array[Int32]?
+  mut components : Array[DrcBody]?
   mut clean_instances : Int32
   mut scan : DrcScan?
 }
@@ -46,6 +48,8 @@ fn drc_body(
     polygons: flat.polygons,
     bounds,
     cost,
+    indices: None,
+    components: None,
     clean_instances: 0,
     scan: None,
   })
@@ -54,6 +58,85 @@ fn drc_body(
 ///|
 fn shift_drc_box(bbox : BBox, dx : Double, dy : Double) -> BBox {
   BBox::new(bbox.min_x + dx, bbox.min_y + dy, bbox.max_x + dx, bbox.max_y + dy)
+}
+
+///|
+// Connected components of the local polygon halo can be carried into the
+// residual independently. Include transitive neighbors so we never cut a
+// same-layer union, a spacing pair, or an enclosure candidate in two.
+fn DrcBody::halo_components(
+  self : DrcBody,
+  layers : Map[(Int32, Int32), Bool],
+  pad : Double,
+) -> Array[DrcBody] {
+  if self.components is Some(components) {
+    return components
+  }
+  let bounds : Array[(Int32, BBox)] = []
+  for i, poly in self.polygons {
+    if layers.contains((poly.layer, poly.datatype)) &&
+      polygon_bbox(poly.points) is Some(box) {
+      bounds.push((i, box))
+    }
+  }
+  let index = SpatialIndex::new(bounds)
+  let parent = Array::makei(self.polygons.length(), fn(i) { i })
+  let sizes = Array::make(self.polygons.length(), 1)
+  let mut candidates = 0
+  for (i, box) in bounds {
+    let neighbors = index.query(box, pad~)
+    candidates += neighbors.length()
+    if candidates > 100_000 {
+      return [self]
+    }
+    for j in neighbors {
+      if j > i {
+        dsu_union(parent, sizes, i, j)
+      }
+    }
+  }
+  let members : Map[Int32, (Array[Int32], BBox)] = Map([])
+  for (i, box) in bounds {
+    let root = dsu_find(parent, i)
+    match members.get(root) {
+      Some((indices, area)) => {
+        indices.push(i)
+        members[root] = (indices, area.union(box))
+      }
+      None => members[root] = ([i], box)
+    }
+  }
+  let components = if members.length() <= 1 {
+    [self]
+  } else {
+    let components = []
+    for (indices, box) in members.values() {
+      components.push({
+        polygons: indices.map(fn(i) { self.polygons[i] }),
+        bounds: Some(box),
+        cost: self.cost,
+        indices: Some(indices),
+        components: None,
+        clean_instances: 0,
+        scan: None,
+      })
+    }
+    components
+  }
+  // A body used as its sole component need not point back to itself.
+  if members.length() > 1 {
+    self.components = Some(components)
+  }
+  components
+}
+
+///|
+fn DrcPlacement::polygon_index(self : DrcPlacement, index : Int32) -> Int32 {
+  self.offset +
+  (match self.body.indices {
+    Some(indices) => indices[index]
+    None => index
+  })
 }
 
 ///|
@@ -189,22 +272,58 @@ fn try_hier_drc(
   }
   guard placed.length() > 1 else { return None }
   let index = SpatialIndex::new(indexed)
-  let interacts = Array::make(placed.length(), false)
+  let interacting : Array[DrcPlacement] = []
+  let separated : Array[DrcPlacement] = []
   for entry in indexed {
-    // Taking the whole body on a halo hit preserves transitive same-layer
-    // unions and enclosure coverage when multiple boundary shapes join.
+    let p = placed[entry.0]
     let neighbors = index.query(entry.1, pad~)
     guard neighbors.length() <= 16 else { return None }
     if neighbors.length() > 1 {
-      interacts[entry.0] = true
+      interacting.push(p)
     } else {
-      let body = placed[entry.0].body
-      body.clean_instances += 1
+      separated.push(p)
+      p.body.clean_instances += 1
     }
   }
-  guard placed.any(fn(p) { p.body.clean_instances > 1 }) else { return None }
-  let residual : Array[FlatPolygon] = []
-  let residual_indices : Array[Int32] = []
+  guard separated.any(fn(p) { p.body.clean_instances > 1 }) else { return None }
+  let residual : Array[(Int32, FlatPolygon)] = []
+  if !interacting.is_empty() {
+    let pieces : Array[DrcPlacement] = []
+    let boxes : Array[(Int32, BBox)] = []
+    for p in interacting {
+      for body in p.body.halo_components(layers, pad) {
+        boxes.push(
+          (pieces.length(), shift_drc_box(body.bounds.unwrap(), p.dx, p.dy)),
+        )
+        pieces.push({ ..p, body, })
+      }
+    }
+    let piece_index = SpatialIndex::new(boxes)
+    for (i, box) in boxes {
+      let p = pieces[i]
+      let partners = piece_index.query(box, pad~)
+      guard partners.length() <= 128 else { return None }
+      if partners.length() == 1 {
+        separated.push(p)
+        continue
+      }
+      for j, poly in p.body.polygons {
+        if layers.contains((poly.layer, poly.datatype)) {
+          residual.push(
+            (
+              p.polygon_index(j),
+              {
+                ..poly,
+                points: poly.points.map(fn(point) {
+                  PointF::new(point.x + p.dx, point.y + p.dy)
+                }),
+              },
+            ),
+          )
+        }
+      }
+    }
+  }
   let applied = Array::make(rules.length(), false)
   let approximate = Array::make(rules.length(), false)
   let hits : Array[DrcHit] = []
@@ -234,35 +353,25 @@ fn try_hier_drc(
       })
     }
   }
-  for i, p in placed {
-    if interacts[i] {
-      for j, poly in p.body.polygons {
-        if layers.contains((poly.layer, poly.datatype)) {
-          residual_indices.push(p.offset + j)
-          residual.push({
-            ..poly,
-            points: poly.points.map(fn(point) {
-              PointF::new(point.x + p.dx, point.y + p.dy)
-            }),
-          })
-        }
+  for p in separated {
+    let scan = match p.body.scan {
+      Some(scan) => scan
+      None => {
+        let scan = scan_drc(p.body.polygons, rules, layers)
+        p.body.scan = Some(scan)
+        scan
       }
-    } else {
-      let scan = match p.body.scan {
-        Some(scan) => scan
-        None => {
-          let scan = scan_drc(p.body.polygons, rules, layers)
-          p.body.scan = Some(scan)
-          scan
-        }
-      }
-      append_scan(scan, p.dx, p.dy, fn(j) { p.offset + j })
     }
+    append_scan(scan, p.dx, p.dy, fn(j) { p.polygon_index(j) })
   }
   if !residual.is_empty() {
-    append_scan(scan_drc(residual, rules, layers), 0.0, 0.0, fn(j) {
-      residual_indices[j]
-    })
+    residual.sort_by(fn(a, b) { a.0.compare(b.0) })
+    append_scan(
+      scan_drc(residual.map(fn(p) { p.1 }), rules, layers),
+      0.0,
+      0.0,
+      fn(j) { residual[j].0 },
+    )
   }
   guard work <= 8_000_000L else { return None }
   // The flat kernel visits rules, then union polygons in bounding-box

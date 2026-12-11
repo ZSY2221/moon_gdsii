@@ -1,7 +1,7 @@
 # Bidirectional Cross-Validation Report (`ZSY2221/gdsii` vs Python `gdstk`)
 
-- **Date**: `2026-12-11 02:05:23 UTC`
-- **Module version**: `0.3.0`
+- **Date**: `2026-12-11 11:22:41 UTC+08:00`
+- **Module version**: `0.4.0`
 - **External Oracle**: `gdstk 1.0.2` (Python 3.12.12)
 - **MoonBit Targets Verified**: `wasm-gc` (`web/engine/gdsii_bridge.wasm`) & `js` (`web/engine/gdsii_bridge.js`)
 - **Result**: **ALL PASSED** (Suite A: 13/13, Suite B: 5/5, Suite C: 16/16, Suite D: 8/8, Suite E: 8/8, Suite F: 1231/1231, Suite G: 3/3)
@@ -23,7 +23,7 @@
 | `A02b_paths_round_caps` | 1 | `0.00e+00` | `1.02e+00` | `0.00e+00` | PASS (wasm-gc & js) |
 | `A03_text_labels_transforms` | 1 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
 | `A04_properties_fidelity` | 2 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
-| `A05_sref_reflect_rotate_mag` | 2 | `0.00e+00` | `0.00e+00` | `6.48e-12` | PASS (wasm-gc & js) |
+| `A05_sref_reflect_rotate_mag` | 2 | `0.00e+00` | `0.00e+00` | `6.49e-12` | PASS (wasm-gc & js) |
 | `A06_aref_rot_reflect_scale` | 2 | `0.00e+00` | `0.00e+00` | `7.44e-12` | PASS (wasm-gc & js) |
 | `A07_3level_hierarchy` | 3 | `0.00e+00` | `0.00e+00` | `1.82e-11` | PASS (wasm-gc & js) |
 | `A08_nonstandard_units` | 1 | `0.00e+00` | `0.00e+00` | `0.00e+00` | PASS (wasm-gc & js) |
@@ -132,3 +132,23 @@ for target in wasm-gc js native; do
   moon test --deny-warn --target "$target" --package ZSY2221/gdsii --file stream_safety_test.mbt
 done
 ```
+
+
+## Hierarchical DRC and LVS regression
+
+The Native, Wasm-GC and JS suites compare full ordered flat and hierarchical DRC reports for Ring Osc, 4×4 SRAM and Defects. The paired array runs also compare the 16,992- and 57,112-polygon clean arrays and the 57,115-polygon defect variant, including cross-instance spacing and all original polygon indices. Each report matches its flat reference. [Array measurements](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BENCHMARK.md)
+
+Three-target CLI regressions exercise five instantiated inverter stages, 16 independently scoped SRAM bitcells, and a routed inverter with two parallel NMOS fingers sized 400 nm and 600 nm. They also verify cycle rejection, model and W/L mismatches with hierarchical device paths, and open and short diagnoses. The routed inverter matches one 1 µm reference NMOS with parallel folding enabled and reports a device-count mismatch when folding is disabled.
+
+## SPEF interoperability
+
+OpenSTA 2.0.17 loaded the inverter SPEF with a matching linked Verilog design. OpenTimer Parser-SPEF expanded the name map and recovered all four inverter nets, the PS/FF/OHM units, and the same R and C as the JSON summary to within 1 ppm. It also parsed a two-net fixture without top-level ports. These checks verify text exchange and values for the exported lumped networks. [OpenSTA SPEF support](https://github.com/The-OpenROAD-Project/OpenSTA/blob/master/doc/Examples.md) · [Parser-SPEF revision](https://github.com/OpenTimer/Parser-SPEF/tree/ae991525d6a98aad2369fb13ad94d8c9eea6801f)
+
+| INV net | Series plus via resistance (Ω) | Ground capacitance (fF) | Lumped time constant (ps) |
+| --- | ---: | ---: | ---: |
+| OUT | 129.9375 | 1.003760 | 0.130426 |
+| IN | 182.2276 | 0.622096 | 0.113363 |
+| VDD | 68.8469 | 0.742560 | 0.051123 |
+| GND | 58.8100 | 0.678160 | 0.039883 |
+
+Run the analytic PEX cases with `moon test --deny-warn --target wasm-gc --package ZSY2221/gdsii --file pex_test.mbt`. The cases check area after unioning overlaps, hole perimeter, configured sheet and via resistance, capacitance and the lumped time constant from a known geometry.

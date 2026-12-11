@@ -1,6 +1,6 @@
 name = "ZSY2221/gdsii"
 
-version = "0.3.0"
+version = "0.4.0"
 
 readme = "README.md"
 
@@ -20,4 +20,4 @@ keywords = [
 
 preferred_target = "wasm-gc"
 
-description = "Pure MoonBit GDSII codec and IC layout engine with hierarchy, polygon sizing, DRC, MOS extraction, SPICE export, and LVS."
+description = "Pure MoonBit GDSII codec and IC layout engine with hierarchical DRC, SPICE and MOS LVS, and interconnect PEX and SPEF export."

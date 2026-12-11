@@ -4,6 +4,7 @@ package "ZSY2221/gdsii"
 import {
   "moonbitlang/core/buffer",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -31,6 +32,10 @@ pub fn build_cell_dag(GdsLibrary) -> CellDag
 
 pub fn check_drc(GdsLibrary, String, rules? : Array[DrcRule]) -> DrcReport raise GdsError
 
+pub fn check_drc_flat(GdsLibrary, String, rules? : Array[DrcRule]) -> DrcReport raise GdsError
+
+pub fn check_drc_hierarchical(GdsLibrary, String, rules? : Array[DrcRule]) -> DrcReport raise GdsError
+
 pub fn clip_flattened_to_library(FlattenedCell, Double, Double, lib_name? : String, clip_bbox? : BBox?) -> GdsLibrary raise GdsError
 
 pub fn decode_bytes(Bytes) -> GdsLibrary raise GdsError
@@ -47,6 +52,8 @@ pub fn default_cmos_connect_rules() -> Array[StackConnectRule]
 
 pub fn default_cmos_drc_rules() -> Array[DrcRule]
 
+pub fn default_cmos_pex_rules() -> Array[PexLayerRule]
+
 pub fn encode_library(GdsLibrary) -> Bytes raise GdsError
 
 pub fn encode_real8(Double) -> Bytes raise GdsError
@@ -58,6 +65,8 @@ pub fn encode_record(@buffer.Buffer, RecordType, RecordPayload) -> Unit raise Gd
 pub fn extract_mos_gates(GdsLibrary, String, active_layer? : (Int32, Int32), poly_layer? : (Int32, Int32), nwell_layer? : (Int32, Int32)) -> MosReport raise GdsError
 
 pub fn extract_nets(GdsLibrary, String, rules? : Array[StackConnectRule]) -> NetlistReport raise GdsError
+
+pub fn extract_pex(GdsLibrary, String, process? : Array[PexLayerRule], connect_rules? : Array[StackConnectRule]) -> PexReport raise GdsError
 
 pub fn extract_spice_subckt(GdsLibrary, String, ports? : Array[String]?, pmos_bulk? : String, nmos_bulk? : String, pmos_model? : String, nmos_model? : String) -> SpiceSubcircuit raise GdsError
 
@@ -77,7 +86,7 @@ pub fn is_orthogonal_polygon(Array[Point]) -> Bool
 
 pub fn is_orthogonal_polygon_f(Array[PointF]) -> Bool
 
-pub fn lvs_compare(SpiceSubcircuit, SpiceSubcircuit, relative_tolerance? : Double, absolute_tolerance_m? : Double) -> LvsReport raise GdsError
+pub fn lvs_compare(SpiceSubcircuit, SpiceSubcircuit, relative_tolerance? : Double, absolute_tolerance_m? : Double, options? : LvsOptions) -> LvsReport raise GdsError
 
 pub fn parse_spice_subckt(String, cell? : String?) -> SpiceSubcircuit raise GdsError
 
@@ -429,6 +438,12 @@ pub(all) enum LvsIssueKind {
 }
 
 #derive(Eq, @debug.Debug)
+pub struct LvsOptions {
+  merge_parallel_mos : Bool
+}
+pub fn LvsOptions::new(merge_parallel_mos? : Bool) -> Self
+
+#derive(Eq, @debug.Debug)
 pub struct LvsReport {
   status : LvsStatus
   layout_devices : Int32
@@ -501,6 +516,57 @@ pub struct Path {
   properties : Array[Property]
 }
 pub fn Path::new(Int32, Int32, Array[Point], width? : Int32, path_type? : Int32, bgn_extn? : Int32?, end_extn? : Int32?, elflags? : Int32?, plex? : Int32?, properties? : Array[Property]) -> Self
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct PexLayer {
+  layer : Int32
+  datatype : Int32
+  length_um : Double
+  area_um2 : Double
+  perimeter_um : Double
+  ground_cap_ff : Double
+  series_ohm : Double
+  via_count : Int32
+  via_ohm : Double
+}
+
+#derive(Eq, @debug.Debug)
+pub struct PexLayerRule {
+  layer : Int32
+  datatype : Int32
+  sheet_ohm : Double
+  area_ff_per_um2 : Double
+  fringe_ff_per_um : Double
+  via_ohm : Double
+}
+pub fn PexLayerRule::new(Int32, Int32, sheet_ohm? : Double, area_ff_per_um2? : Double, fringe_ff_per_um? : Double, via_ohm? : Double) -> Self
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct PexNet {
+  id : Int32
+  name : String
+  ports : Array[String]
+  layers : Array[PexLayer]
+  length_um : Double
+  area_um2 : Double
+  perimeter_um : Double
+  ground_cap_ff : Double
+  series_ohm : Double
+  via_ohm : Double
+  delay_ps : Double
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct PexReport {
+  cell_name : String
+  net_count : Int32
+  nets : Array[PexNet]
+  unmodeled_layers : Array[(Int32, Int32)]
+  ambiguous_ports : Array[String]
+  incomplete_diffusion : Bool
+  approximate_geometry : Bool
+}
+pub fn PexReport::to_spef(Self) -> String raise GdsError
 
 #derive(Eq, @debug.Debug)
 pub struct Point {

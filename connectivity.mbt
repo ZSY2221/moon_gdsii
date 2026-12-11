@@ -294,7 +294,24 @@ priv struct PhysicalConnectivity {
   report : NetlistReport
   nodes : Array[ConnNode]
   node_to_net : Array[Int32]
+  label_indexes : Map[Int32, SpatialIndex]
   indexes : Map[(Int32, Int32), SpatialIndex]
+}
+
+///|
+fn matching_label_nodes(
+  nodes : Array[ConnNode],
+  indexes : Map[Int32, SpatialIndex],
+  layer : Int32,
+  point : PointF,
+) -> Array[Int32] {
+  guard indexes.get(layer) is Some(index) else { return [] }
+  index
+  .query(BBox::new(point.x, point.y, point.x, point.y), pad=1.0)
+  .filter(fn(i) {
+    let node = nodes[i]
+    point_near_polygon(point, node.points, node.bbox, 1.0)
+  })
 }
 
 ///|
@@ -482,17 +499,11 @@ fn extract_flat_connectivity(
   }
   let comp_labels : Map[Int32, Array[String]] = Map([])
   for tx in flat.texts {
-    guard label_indexes.get(tx.layer) is Some(index) else { continue }
-    let p = tx.position
-    let cands = index.query(BBox::new(p.x, p.y, p.x, p.y), pad=1.0)
-    for ni in cands {
-      let nd = nodes[ni]
-      if point_near_polygon(tx.position, nd.points, nd.bbox, 1.0) {
-        let r = dsu_find(parent, ni)
-        match comp_labels.get(r) {
-          Some(arr) => if !arr.contains(tx.text) { arr.push(tx.text) }
-          None => comp_labels[r] = [tx.text]
-        }
+    for ni in matching_label_nodes(nodes, label_indexes, tx.layer, tx.position) {
+      let r = dsu_find(parent, ni)
+      match comp_labels.get(r) {
+        Some(arr) => if !arr.contains(tx.text) { arr.push(tx.text) }
+        None => comp_labels[r] = [tx.text]
       }
     }
   }
@@ -677,6 +688,7 @@ fn extract_flat_connectivity(
     },
     nodes,
     node_to_net,
+    label_indexes,
     indexes,
   }
 }

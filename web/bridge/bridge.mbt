@@ -1447,6 +1447,7 @@ fn err_json(msg : String) -> Int32 {
 /// - Command 16 accepts explicit regions with holes and returns Boolean or sizing results.
 /// - Commands 17–20 accept framed layout options and return SPICE, LVS, derived
 ///   layers, and directional enclosure plus isolation candidates respectively.
+/// - Command 21 returns parasitic RC estimates and lumped SPEF in framed JSON.
 #export_name("run_cmd")
 pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
   let raw = Bytes::from_array(in_bytes)
@@ -1910,7 +1911,7 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
       }
     }
     16 => run_region_command(raw) catch { e => err_json(e.to_string()) }
-    17 | 18 | 19 | 20 =>
+    17 | 18 | 19 | 20 | 21 =>
       run_analysis_command(cmd, raw, use_retained, arg0) catch {
         e => err_json(e.to_string())
       }

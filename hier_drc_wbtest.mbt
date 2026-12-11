@@ -87,3 +87,38 @@ test "hierarchical DRC falls back for rotations outside Manhattan and dense arra
     assert_eq(check_drc_hierarchical(lib, name), check_drc_flat(lib, name))
   }
 }
+
+///|
+test "a boundary interaction retains the provenance of a separated interior contour" {
+  let leaf = GdsCell::new("LEAF", elements=[
+    Boundary(Boundary::rect(7, 0, 0, 0, 20, 20)),
+    Boundary(Boundary::rect(7, 0, 100, 0, 104, 20)),
+  ])
+  let root = GdsCell::new("TOP", elements=[
+    Aref(
+      Aref::new(
+        "LEAF",
+        4,
+        1,
+        Point::new(0, 0),
+        Point::new(1200, 0),
+        Point::new(0, 300),
+      ),
+    ),
+    Boundary(Boundary::rect(7, 0, -20, 0, -5, 20)),
+  ])
+  let rules = [
+    DrcRule::new("Width", MinWidth, 7, 0, 10),
+    DrcRule::new("Spacing", MinSpacing, 7, 0, 10),
+  ]
+  let lib = GdsLibrary::new("LIB", cells=[leaf, root])
+  let rule_layers = drc_rule_layers(rules)
+  let cells = indexed_cells(lib)
+  let body = drc_body(cells, leaf, identity_placement(), rule_layers).unwrap()
+  assert_eq(body.halo_components(rule_layers, 10.0).length(), 2)
+  let report = try_hier_drc(lib, "TOP", rules).unwrap()
+  assert_eq(report, check_drc_flat(lib, "TOP", rules~))
+  assert_eq(report.violation_count, 5)
+  assert_eq(report.violations[0].poly_indices, [1])
+  assert_eq(report.violations[4].poly_indices, [8, 0])
+}

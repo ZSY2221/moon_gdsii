@@ -1,0 +1,147 @@
+///|
+const PEX_USAGE = "Usage: gds_cli pex [--cell NAME] [--json] [--spef OUTPUT.spef] [--] FILE.gds"
+
+///|
+fn run_pex_cli(args : ArrayView[String]) -> Int32 {
+  let mut json = false
+  for arg in args {
+    if arg == "--" {
+      break
+    }
+    if arg == "--json" {
+      json = true
+    }
+  }
+  let mut parse_options = true
+  let mut cell = None
+  let mut output = None
+  let mut input = None
+  let mut i = 0
+  while i < args.length() {
+    let arg = args[i]
+    i += 1
+    if !parse_options {
+      guard input is None else {
+        print_cli_error("", PEX_USAGE, json)
+        return 2
+      }
+      input = Some(arg)
+      continue
+    }
+    match arg {
+      "--help" => {
+        println(PEX_USAGE)
+        return 0
+      }
+      "--" => parse_options = false
+      "--json" => ()
+      "--cell" | "--spef" => {
+        guard args.get(i) is Some(value) &&
+          !value.is_empty() &&
+          !value.has_prefix("-") else {
+          print_cli_error(
+            "",
+            "Expected a value for " + arg + "\n" + PEX_USAGE,
+            json,
+          )
+          return 2
+        }
+        i += 1
+        if arg == "--cell" && cell is None {
+          cell = Some(value)
+        } else if arg == "--spef" && output is None {
+          output = Some(value)
+        } else {
+          print_cli_error("", "Repeated " + arg, json)
+          return 2
+        }
+      }
+      _ => {
+        guard !arg.has_prefix("-") && input is None else {
+          print_cli_error("", PEX_USAGE, json)
+          return 2
+        }
+        input = Some(arg)
+      }
+    }
+  }
+  guard input is Some(path) else {
+    print_cli_error("", PEX_USAGE, json)
+    return 2
+  }
+  if output == Some(path) {
+    print_cli_error(
+      path, "SPEF output must use a different path from the layout", json,
+    )
+    return 2
+  }
+  let bytes = @fs.read_file_to_bytes(path) catch {
+    error => {
+      print_cli_error(
+        path,
+        "Cannot read layout: " + @debug.to_string(error),
+        json,
+      )
+      return 1
+    }
+  }
+  let lib = @gdsii.decode_bytes(bytes) catch {
+    error => {
+      print_cli_error(path, "Cannot decode layout: " + error.to_string(), json)
+      return 1
+    }
+  }
+  let top = match cell {
+    Some(name) => name
+    None => {
+      guard @gdsii.top_cells(lib) is [only] else {
+        print_cli_error(
+          path, "PEX requires --cell NAME when the library does not have one top cell",
+          json,
+        )
+        return 1
+      }
+      only
+    }
+  }
+  let report = @gdsii.extract_pex(lib, top) catch {
+    error => {
+      print_cli_error(
+        path,
+        "Cannot extract parasitics: " + error.to_string(),
+        json,
+      )
+      return 1
+    }
+  }
+  if !json || output is Some(_) {
+    let spef = report.to_spef() catch {
+      error => {
+        print_cli_error(path, error.to_string(), json)
+        return 1
+      }
+    }
+    match output {
+      Some(file) =>
+        @fs.write_string_to_file(file, spef) catch {
+          error => {
+            print_cli_error(
+              file,
+              "Cannot write SPEF: " + @debug.to_string(error),
+              json,
+            )
+            return 1
+          }
+        }
+      None => println(spef.strip_suffix("\n").unwrap().to_owned())
+    }
+  }
+  if json {
+    println(
+      Json::object({ "ok": Json(true), "report": @json.to_json(report) }).stringify(
+        indent=2,
+      ),
+    )
+  }
+  0
+}

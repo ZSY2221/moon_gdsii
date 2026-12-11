@@ -453,6 +453,13 @@ fn main {
     }
     return
   }
+  if argv.get(prefix) == Some("pex") {
+    let status = run_pex_cli(argv[prefix + 1:])
+    if status != 0 {
+      @env.exit(status)
+    }
+    return
+  }
   let mut path = None
   let mut cell = None
   let mut json = false
@@ -488,6 +495,7 @@ fn main {
     if options && arg == "--help" {
       println(usage)
       println(LVS_USAGE)
+      println(PEX_USAGE)
       return
     }
     if options && arg == "--json" {

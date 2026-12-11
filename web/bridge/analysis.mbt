@@ -280,6 +280,24 @@ fn bridge_extensions(
 }
 
 ///|
+fn bridge_pex(
+  lib : @gdsii.GdsLibrary,
+  cell : String,
+) -> String raise @gdsii.GdsError {
+  let report = @gdsii.extract_pex(lib, cell)
+  let spef = if report.net_count == 0 {
+    Json::null()
+  } else {
+    Json(report.to_spef())
+  }
+  Json::object({
+    "ok": Json(true),
+    "report": @json.to_json(report),
+    "spef": spef,
+  }).stringify()
+}
+
+///|
 fn run_analysis_command(
   cmd : Int32,
   raw : Bytes,
@@ -303,6 +321,7 @@ fn run_analysis_command(
     17 => bridge_spice(lib, cell)
     18 => bridge_lvs(lib, cell, opts)
     19 => bridge_derived_layer(lib, cell, opts)
+    21 => bridge_pex(lib, cell)
     _ => bridge_extensions(lib, cell, opts)
   }
   set_out_str(response)

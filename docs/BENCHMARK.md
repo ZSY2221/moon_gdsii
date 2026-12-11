@@ -117,3 +117,25 @@ tools/oracle/venv/bin/python tools/bench/run.py
 ```
 
 Each script prints JSON. The array driver includes fixture hashes, analysis counts, and speedups. For MoonBit-only benchmarks, add `--skip-gdstk`.
+
+## 0.4.0 hierarchical DRC
+
+On December 11, 2026, the same WSL2 host and toolchain ran both DRC paths from one release binary on identical decoded input. Each table entry reports the median of nine benchmark samples, flat → hierarchical in milliseconds, and the ratio of those medians. Timings include geometry preparation inside each call and exclude GDSII decoding.
+
+| Backend | 16,992 polygons, clean | 57,112 polygons, clean | 57,115 polygons, four violations |
+| --- | ---: | ---: | ---: |
+| Native | 85.06 → 0.637 (133.5×) | 276.91 → 0.764 (362.6×) | 283.76 → 1.386 (204.7×) |
+| Wasm-GC | 72.08 → 0.434 (166.0×) | 346.11 → 0.665 (520.8×) | 344.74 → 1.226 (281.3×) |
+| JS | 155.85 → 0.970 (160.7×) | 617.59 → 1.409 (438.4×) | 625.35 → 2.222 (281.4×) |
+
+A second run measured 144.9×, 167.9×, 140.3× on 16,992 polygons and 364.4×, 494.3×, 463.2× on 57,112 polygons, in Native, Wasm-GC and JS order.
+
+The 12×12 and 22×22 layouts repeat a 118-polygon ring-oscillator body. Their placements are well separated. The hierarchy path evaluates the reusable body once per orientation and processes the small set of boundary components whose rule-distance halos interact. The defect fixture adds two Metal1 rectangles and one contact at the top level. It exercises minimum width, spacing between the rectangles, cross-instance spacing to a ring-oscillator rail, and contact enclosure. The measured ratios apply to this array workload. Dense interactions and unsupported transforms can use the flat path.
+
+Full reports match exactly for both clean arrays and the defect array on all three backends. Equality includes rule order, kinds, measured values, threshold values, bounding boxes, original polygon indices, and approximation flags. The three-backend core suite also compares complete Ring Osc, 4×4 SRAM, and Defects reports and exercises rotated placements and dense fallback. gdstk 1.0.2 independently matches the flattened geometry counts for both clean arrays and the injected variant.
+
+```sh
+python tools/bench/scale.py --paired --large
+python tools/bench/scale.py --paired --stress
+python tools/bench/scale.py --paired --stress --defects
+```

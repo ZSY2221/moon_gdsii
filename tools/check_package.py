@@ -1,4 +1,5 @@
 import re
+import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
@@ -85,9 +86,11 @@ def main():
                               and (ROOT / subpath).is_file(), f"Unknown release document in {name}: {url}")
                     links.add(url)
         print(f"{archive.name}: extracted and checked {len(files)} files, {archive.stat().st_size} ZIP bytes, "
-              f"metadata, and {len(links)} absolute links")
+              f"metadata, and {len(links)} absolute links", flush=True)
         for link in sorted(links):
             print(link)
+        subprocess.run(["moon", "test", "--deny-warn", "--target", "wasm-gc"],
+                       cwd=unpacked, check=True, timeout=180)
 
 
 if __name__ == "__main__":

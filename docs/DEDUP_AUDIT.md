@@ -31,7 +31,7 @@ All queries executed on `2026-12-08`:
 | `hsy-bit/moonbit-circuit-solver@0.1.1` | Analog / Transistor Simulation | SPICE MNA netlists | Upstream circuit verification |
 | `SongYZZZ/moon-liberty@0.5.0` | Cell Library Timing | Liberty (`.lib`) NLDM tables | Upstream standard-cell characterization |
 | `yesuifengliu/sta@0.1.0` | Gate-Level Timing | Static Timing Analysis | Upstream timing signoff |
-| `alicedhaha/moonrcinspect@0.2.1` | Parasitic Extraction | SPEF RC networks | Post-layout RC vs physical layout geometry |
+| `alicedhaha/moonrcinspect@0.2.1` | RC Network Inspection | SPEF RC networks | Reads parasitics produced by a layout extractor |
 | `zhuguiyuan/eda-router@0.1.3` | Place & Route | Congestion-aware routing | Routing topology before GDSII stream-out |
 | `001-Elsa/gerberguard@0.1.0` | PCB Manufacturing | RS-274X Gerber (board level) | Adjacent board preflight, distinct from IC silicon mask GDSII |
 | `IvanAXu/BioSeqs@0.1.16` | Bioinformatics (`edaseq_demo`) | Sequence analysis | Unrelated |
@@ -40,3 +40,12 @@ All queries executed on `2026-12-08`:
 The 0.2.0 export provides a SPICE subcircuit boundary for simulators that accept four-terminal MOS devices. The checked `hsy-bit/moonbit-circuit-solver` parser models MOS with D/G/S and a model name. Its representation needs B and W/L support to preserve the deck in full. [Downstream parser](https://github.com/hsy-bit/moonbit-circuit-solver/blob/249fad4b2863a4a81cb13a6c7a4924b2e13fa2b0/src/spice/parser.mbt#L228)
 
 Version 0.3.0 adds a layout-to-schematic comparison path within the same IC layout stage. It reads flat four-terminal MOS subcircuits, checks named terminals, D/S symmetry, and device dimensions, and returns differences. The registry and repository queries above record the pre-release audit on December 8, 2026.
+
+
+## 0.4.0 update
+
+On December 11, 2026, `moon search gdsii`, `drc`, and `lvs` each matched the released `ZSY2221/gdsii@0.3.0`. `moon search spef` matched `alicedhaha/moonrcinspect@0.2.1`. `moon search pex` returned no matches. These searches reflect registry metadata and keyword matching.
+
+The 0.4.0 candidate adds hierarchical DRC and MOS schematic expansion with parallel-finger folding. Its PEX starts from GDSII polygons and via connectivity and estimates lumped parasitics from explicit layer coefficients. MoonRCInspect starts from SPEF and builds a normalized RC graph for analysis, auditing, and visualization. The IEEE 1481-1998 `*D_NET` exchange path carries our lumped R and ground C. MoonRCInspect's Elmore analysis requires an identified single driver and a connected tree. The GDSII-derived SPEF declares ports as bidirectional because the labels carry no driver direction. [MoonRCInspect source and support matrix](https://github.com/alicedhaha/RCInspect/tree/20d1af2ac97a702b7bc16a8d9a0ee205ef038df2)
+
+A separate build of that upstream CLI on the current MoonBit toolchain hit deprecated syntax and API errors in its sources and its pinned async dependency. Executed SPEF compatibility checks used OpenSTA and OpenTimer Parser-SPEF. [SPEF interoperability results](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md#spef-interoperability)

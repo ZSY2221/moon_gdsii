@@ -171,7 +171,7 @@ async function testEngine(label, exp) {
   assert.equal(invoke(exp, 15).status, 0);
   assert.notEqual(invoke(exp, 102).status, 0);
 
-  // Commands 17–20 use the same framing for direct and retained input.
+  // Commands 17–21 use the same framing for direct and retained input.
   const empty = new Uint8Array(0);
   const rpc = (command, opts, bytes = empty, status = 0) => {
     const reply = invoke(exp, command, framePayload(opts, bytes));
@@ -211,6 +211,28 @@ async function testEngine(label, exp) {
   assert.equal(frontend.openLayout(inv).ok, true);
   assert.equal(frontend.analyze(118, "INV", { golden: "inv" }).status, "Clean");
   assert.equal(rpc(18, { schematic: golden }, inv).status, "Clean");
+  const hier = `.SUBCKT INV OUT IN VDD GND
+.SUBCKT PAIR OUT IN VDD GND
+MP VDD IN OUT VDD PMOS W=1.2u L=200n
+MN1 OUT IN GND GND NMOS W=400n L=200n
+MN2 GND IN OUT GND NMOS W=600n L=200n
+.ENDS PAIR
+X1 OUT IN VDD GND PAIR
+.ENDS INV`;
+  assert.equal(rpc(18, { schematic: hier }, inv).status, "Clean");
+  const hierFault = rpc(18, { schematic: hier.replace("600n", "800n") }, inv);
+  assert.equal(hierFault.status, "Mismatch");
+  assert.equal(hierFault.issues[0].schematic_device, "X1/MN1");
+  const pex = rpc(21, { cell: "INV" }, inv);
+  assert.deepEqual(pex, frontend.analyze(121, "INV"));
+  assert.equal(pex.report.cell_name, "INV");
+  assert.equal(pex.report.net_count, pex.report.nets.length);
+  assert.deepEqual(pex.report.nets.flatMap((net) => net.ports).sort(), ["GND", "IN", "OUT", "VDD"]);
+  assert.ok(pex.report.nets[0].delay_ps > 0);
+  assert.ok(pex.spef.startsWith('*SPEF "IEEE 1481-1998"\n*DESIGN "INV"\n'));
+  assert.equal(pex.spef.match(/^\*D_NET /gm).length, pex.report.net_count);
+  assert.equal(pex.spef.match(/^\*END$/gm).length, pex.report.net_count);
+  assert.match(rpc(21, { cell: "ABSENT" }, inv, 1).error, /DanglingReference/);
   const mismatch = rpc(18, { schematic: golden.replace("200n", "300n") }, inv);
   assert.equal(mismatch.status, "Mismatch");
   const changed = mismatch.issues.find((issue) => issue.kind === "Dimension");
@@ -315,6 +337,7 @@ async function testEngine(label, exp) {
 
   assert.equal(invoke(exp, 15).status, 0);
   assert.match(rpc(117, {}, empty, 1).error, /session/);
+  assert.match(rpc(121, {}, empty, 1).error, /session/);
 
   const sky130 = frontend.sample(6);
   assert.deepEqual(Buffer.from(sky130), fs.readFileSync(path.join(
@@ -329,7 +352,7 @@ async function testEngine(label, exp) {
   assert.equal(frontend.analyze(119, skyLib.top_cells[0], { op: "OR", a_layer: [67, 20], b_layer: [68, 20] }).ok, true);
 
   console.log(
-    `[smoke_test] ${label}: ALL PASS (presets, exports, SPICE/LVS, Boolean/Sizing, directional DRC, isolated nets)`
+    `[smoke_test] ${label}: ALL PASS (presets, exports, SPICE/LVS, Boolean/Sizing, directional DRC, isolated nets, PEX/SPEF)`
   );
 }
 

@@ -1,5 +1,5 @@
 ///|
-const LVS_USAGE = "Usage: gds_cli lvs [--json] [--cell NAME] [--schematic-cell NAME] [--] FILE.gds GOLDEN.spice"
+const LVS_USAGE = "Usage: gds_cli lvs [--json] [--no-merge-parallel] [--cell NAME] [--schematic-cell NAME] [--] FILE.gds GOLDEN.spice"
 
 ///|
 fn print_lvs_report(
@@ -68,6 +68,7 @@ fn check_lvs_files(
   layout_cell : String?,
   schematic_cell : String?,
   json : Bool,
+  merge_parallel_mos : Bool,
 ) -> Int32 {
   let bytes = @fs.read_file_to_bytes(layout_path) catch {
     error => {
@@ -140,7 +141,11 @@ fn check_lvs_files(
       return 1
     }
   }
-  let report = @gdsii.lvs_compare(layout, reference) catch {
+  let report = @gdsii.lvs_compare(
+    layout,
+    reference,
+    options=@gdsii.LvsOptions::new(merge_parallel_mos~),
+  ) catch {
     error => {
       print_cli_error(
         layout_path,
@@ -177,6 +182,7 @@ fn run_lvs_cli(args : ArrayView[String]) -> Int32 {
     }
   }
   let mut options = true
+  let mut merge_parallel_mos = true
   let mut layout_cell = None
   let mut schematic_cell = None
   let files : Array[String] = []
@@ -194,6 +200,7 @@ fn run_lvs_cli(args : ArrayView[String]) -> Int32 {
         }
         "--" => options = false
         "--json" => ()
+        "--no-merge-parallel" => merge_parallel_mos = false
         "--cell" | "--schematic-cell" => {
           guard args.get(i) is Some(name) &&
             !name.is_empty() &&
@@ -230,6 +237,6 @@ fn run_lvs_cli(args : ArrayView[String]) -> Int32 {
     return 2
   }
   check_lvs_files(
-    layout_path, schematic_path, layout_cell, schematic_cell, json,
+    layout_path, schematic_path, layout_cell, schematic_cell, json, merge_parallel_mos,
   )
 }

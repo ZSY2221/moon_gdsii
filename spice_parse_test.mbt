@@ -112,3 +112,53 @@ test "typed physical MOS extraction and the SPICE text retain the same terminals
     assert_true((device.length_m - other.length_m).abs() < 1.0e-18)
   }
 }
+
+///|
+test "SPICE flattens nested lexical definitions in instance order" {
+  let circuit = @gdsii.parse_spice_subckt(
+    (
+      #|.SUBCKT TOP A Y
+      #|.SUBCKT STAGE IN OUT
+      #|.SUBCKT DEVICE G D
+      #|M1 D G n 0 NMOS W=1u L=200n
+      #|M2 n G 0 0 NMOS W=1u L=200n
+      #|.ENDS DEVICE
+      #|Xinner IN OUT DEVICE
+      #|.ENDS STAGE
+      #|X1 A MID STAGE
+      #|X2 mid Y STAGE
+      #|.ENDS TOP
+    ),
+  )
+  assert_eq(circuit.devices.map(fn(d) { d.name }), [
+    "X1/Xinner/M1", "X1/Xinner/M2", "X2/Xinner/M1", "X2/Xinner/M2",
+  ])
+  assert_eq(circuit.devices[0].source, "X1/Xinner/n")
+  assert_eq(circuit.devices[2].source, "X2/Xinner/n")
+  assert_eq(
+    circuit.devices[0].drain.to_upper(),
+    circuit.devices[2].gate.to_upper(),
+  )
+  assert_eq(circuit.devices[3].source, "0")
+}
+
+///|
+test "SPICE reports cyclic calls, unknown targets and wrong pin counts" {
+  for
+    (tail, expected) in [
+      ("X1 A TOP\n.ENDS TOP", "Cyclic .SUBCKT"),
+      ("X1 A SUB\n.ENDS TOP\n.SUBCKT SUB N\nX2 N TOP\n.ENDS SUB", "X1/X2"),
+      ("X1 A MISSING\n.ENDS TOP", "Unknown .SUBCKT"),
+      ("X1 A A SUB\n.ENDS TOP\n.SUBCKT SUB N\n.ENDS SUB", "Wrong port count"),
+    ] {
+    let result = Ok(
+      @gdsii.parse_spice_subckt(".SUBCKT TOP A\n" + tail, cell=Some("TOP")),
+    ) catch {
+      e => Err(e)
+    }
+    guard result is Err(error) else {
+      fail("invalid hierarchical deck was accepted")
+    }
+    assert_true(error.to_string().contains(expected))
+  }
+}

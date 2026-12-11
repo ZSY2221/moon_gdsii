@@ -84,6 +84,23 @@ test "ring LVS checks five inverter stages and the anchored feedback node" {
     "RING_OSC_5_TOP",
   )
   assert_eq(@gdsii.lvs_compare(actual, expected).status, @gdsii.Clean)
+  let reference = @gdsii.parse_spice_subckt(
+    (
+      #|.SUBCKT RING VDD GND OSC_OUT
+      #|.SUBCKT INV A Y VP VN
+      #|MN Y A VN VN NMOS W=1u L=200n
+      #|MP Y A VP VP PMOS W=1.2u L=200n
+      #|.ENDS INV
+      #|X1 OSC_OUT P1 VDD GND INV
+      #|X2 P1 P2 VDD GND INV
+      #|X3 P2 P3 VDD GND INV
+      #|X4 P3 P4 VDD GND INV
+      #|X5 P4 OSC_OUT VDD GND INV
+      #|.ENDS RING
+    ),
+  )
+  assert_eq(reference.devices[9].name, "X5/MP")
+  assert_eq(@gdsii.lvs_compare(actual, reference).status, @gdsii.Clean)
 }
 
 ///|
@@ -147,6 +164,31 @@ test "SRAM LVS matches 16 six-transistor cells with independent storage net name
   let report = @gdsii.lvs_compare(actual, expected)
   assert_eq(report.status, @gdsii.Clean)
   assert_eq(report.layout_devices, 96)
+  let text = StringBuilder()
+  text.write_string(".SUBCKT ARRAY " + ports.join(" ") + "\n")
+  text.write_string(
+    (
+      #|.SUBCKT CELL VDD GND WL BL BLB
+      #|MPA Q QB VDD VDD PMOS W=900n L=200n
+      #|MPB QB Q VDD VDD PMOS W=900n L=200n
+      #|MNA Q QB GND GND NMOS W=1.2u L=200n
+      #|MNB QB Q GND GND NMOS W=1.2u L=200n
+      #|MAX BL WL Q GND NMOS W=650n L=200n
+      #|MAY BLB WL QB GND NMOS W=650n L=200n
+      #|.ENDS CELL
+    ),
+  )
+  for row = 0; row < 4; row = row + 1 {
+    for col = 0; col < 4; col = col + 1 {
+      text.write_string(
+        "\nX\{row}_\{col} VDD GND WL\{row} BL\{col} BLB\{col} CELL",
+      )
+    }
+  }
+  text.write_string("\n.ENDS ARRAY")
+  let reference = @gdsii.parse_spice_subckt(text.to_string())
+  assert_eq(reference.devices[95].name, "X3_3/MAY")
+  assert_eq(@gdsii.lvs_compare(actual, reference).status, @gdsii.Clean)
 }
 
 ///|
@@ -292,4 +334,70 @@ test "LVS exact search rejects two disjoint cycles with the same refinement colo
   let report = @gdsii.lvs_compare(test_mos_cycles(true), test_mos_cycles(false))
   assert_eq(report.status, @gdsii.Mismatch)
   assert_true(report.issues.any(fn(issue) { issue.kind is Topology }))
+}
+
+///|
+test "LVS folds parallel fingers with reversed D/S and diagnoses folded width" {
+  let layout = @gdsii.parse_spice_subckt(
+    (
+      #|.SUBCKT INV IN OUT VDD GND
+      #|MN1 OUT IN GND GND NMOS W=400n L=200n
+      #|MN2 GND IN OUT GND nmos W=600n L=200n
+      #|MP OUT IN VDD VDD PMOS W=1.2u L=200n
+      #|.ENDS INV
+    ),
+  )
+  let deck =
+    #|.SUBCKT INV IN OUT VDD GND
+    #|X1 IN OUT VDD GND REF
+    #|.ENDS INV
+    #|.SUBCKT REF A Y VP VN
+    #|MN Y A VN VN NMOS W=1u L=200n
+    #|MP Y A VP VP PMOS W=1.2u L=200n
+    #|.ENDS REF
+  let reference = @gdsii.parse_spice_subckt(deck, cell=Some("INV"))
+  let report = @gdsii.lvs_compare(layout, reference)
+  assert_eq(report.status, @gdsii.Clean)
+  assert_eq(report.layout_devices, 2)
+  let separate = @gdsii.lvs_compare(
+    layout,
+    reference,
+    options=@gdsii.LvsOptions::new(merge_parallel_mos=false),
+  )
+  assert_eq(separate.issues[0].kind, @gdsii.DeviceCount)
+  let wide = @gdsii.parse_spice_subckt(
+    deck.replace_all(old="W=1u", new="W=1.4u"),
+    cell=Some("INV"),
+  )
+  let wrong = @gdsii.lvs_compare(layout, wide)
+  assert_eq(wrong.status, @gdsii.Mismatch)
+  assert_eq(wrong.issues[0].kind, @gdsii.Dimension)
+  assert_eq(wrong.issues[0].schematic_device, Some("X1/MN"))
+  assert_eq(wrong.issues[0].parameter, Some("W"))
+}
+
+///|
+test "LVS keeps fingers with distinct gate, bulk, model, length or terminal pairs" {
+  let golden = @gdsii.parse_spice_subckt(
+    (
+      #|.SUBCKT REF A Y B GND
+      #|M Y A GND GND NMOS W=1u L=200n
+      #|.ENDS REF
+    ),
+  )
+  for
+    different in [
+      "Y B GND GND NMOS W=500n L=200n", "Y A GND B NMOS W=500n L=200n", "Y A GND GND PMOS W=500n L=200n",
+      "Y A GND GND NMOS W=500n L=201n", "B A GND GND NMOS W=500n L=200n",
+    ] {
+    let split = @gdsii.parse_spice_subckt(
+      ".SUBCKT REF A Y B GND\nM1 Y A GND GND NMOS W=500n L=200n\nM2 " +
+      different +
+      "\n.ENDS REF",
+    )
+    let report = @gdsii.lvs_compare(split, golden)
+    assert_eq(report.status, @gdsii.Mismatch)
+    assert_eq(report.layout_devices, 2)
+    assert_true(report.issues.any(fn(issue) { issue.kind is DeviceCount }))
+  }
 }

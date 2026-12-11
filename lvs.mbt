@@ -445,15 +445,91 @@ fn lvs_port_issues(
 }
 
 ///|
+/// Controls equivalences applied before exact MOS graph comparison.
+#derive(Debug, Eq)
+pub struct LvsOptions {
+  merge_parallel_mos : Bool
+}
+
+///|
+/// Enables parallel MOS width folding by default.
+pub fn LvsOptions::new(merge_parallel_mos~ : Bool = true) -> LvsOptions {
+  { merge_parallel_mos, }
+}
+
+///|
+fn lvs_fold_parallel(
+  circuit : SpiceSubcircuit,
+) -> SpiceSubcircuit raise GdsError {
+  let names : Map[String, Bool] = Map([])
+  let groups : Map[((String, String), (String, String, String, UInt64)), Int32] = Map([],
+  )
+  let devices : Array[SpiceMos] = []
+  for mos in circuit.devices {
+    let name = mos.name.to_upper()
+    let d = mos.drain.to_upper()
+    let s = mos.source.to_upper()
+    if name.is_empty() ||
+      names.contains(name) ||
+      mos.model.is_empty() ||
+      !mos.width_m.is_finite() ||
+      !mos.length_m.is_finite() ||
+      mos.width_m <= 0.0 ||
+      mos.length_m <= 0.0 {
+      raise GdsError::InvalidGeometry(
+        "LVS requires unique MOS names, models and finite positive W/L",
+      )
+    }
+    if d.is_empty() ||
+      s.is_empty() ||
+      mos.gate.is_empty() ||
+      mos.bulk.is_empty() {
+      raise GdsError::InvalidGeometry("LVS requires nonempty node names")
+    }
+    names[name] = true
+    let terminals = if d <= s { (d, s) } else { (s, d) }
+    let key = (
+      terminals,
+      (
+        mos.gate.to_upper(),
+        mos.bulk.to_upper(),
+        mos.model.to_upper(),
+        mos.length_m.reinterpret_as_uint64(),
+      ),
+    )
+    match groups.get(key) {
+      Some(index) => {
+        let first = devices[index]
+        let width = first.width_m + mos.width_m
+        if !width.is_finite() {
+          raise GdsError::InvalidGeometry(
+            "Combined parallel MOS width is not finite",
+          )
+        }
+        devices[index] = { ..first, width_m: width, }
+      }
+      None => {
+        groups[key] = devices.length()
+        devices.push(mos)
+      }
+    }
+  }
+  { ..circuit, devices, }
+}
+
+///|
 /// Compares flat four-terminal MOS netlists. Ports and node 0 are anchored by
 /// name, internal node and instance names are ignored, and D/S may swap.
 /// Dimensions match within absolute tolerance plus relative tolerance times
-/// the reference value. Topology is certified by an exact, bounded search.
+/// the reference value. By default parallel MOS devices with equal model,
+/// length, gate and bulk are folded to total width. Counts describe the
+/// folded circuit. Topology is certified by an exact, bounded search.
 pub fn lvs_compare(
   layout : SpiceSubcircuit,
   schematic : SpiceSubcircuit,
   relative_tolerance~ : Double = 0.01,
   absolute_tolerance_m~ : Double = 1.0e-12,
+  options~ : LvsOptions = LvsOptions::new(),
 ) -> LvsReport raise GdsError {
   if !relative_tolerance.is_finite() ||
     !absolute_tolerance_m.is_finite() ||
@@ -462,6 +538,17 @@ pub fn lvs_compare(
     raise GdsError::InvalidGeometry(
       "LVS tolerances must be finite and nonnegative",
     )
+  }
+  let raw_layout_devices = layout.devices.length()
+  let raw_schematic_devices = schematic.devices.length()
+  let within_budget = raw_layout_devices <= 16_384 &&
+    raw_schematic_devices <= 16_384 &&
+    layout.ports.length() <= 16_384 &&
+    schematic.ports.length() <= 16_384
+  let (layout, schematic) = if within_budget && options.merge_parallel_mos {
+    (lvs_fold_parallel(layout), lvs_fold_parallel(schematic))
+  } else {
+    (layout, schematic)
   }
   let layout_devices = layout.devices.length()
   let schematic_devices = schematic.devices.length()
@@ -478,10 +565,7 @@ pub fn lvs_compare(
     )
     report(Inconclusive)
   }
-  if layout_devices > 16_384 ||
-    schematic_devices > 16_384 ||
-    layout.ports.length() > 16_384 ||
-    schematic.ports.length() > 16_384 {
+  if !within_budget {
     return limited()
   }
   let a = lvs_graph(layout)

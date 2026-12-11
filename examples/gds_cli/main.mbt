@@ -446,6 +446,13 @@ fn main {
   } else {
     1
   }
+  if argv.get(prefix) == Some("lvs") {
+    let status = run_lvs_cli(argv[prefix + 1:])
+    if status != 0 {
+      @env.exit(status)
+    }
+    return
+  }
   let mut path = None
   let mut cell = None
   let mut json = false
@@ -480,6 +487,7 @@ fn main {
     }
     if options && arg == "--help" {
       println(usage)
+      println(LVS_USAGE)
       return
     }
     if options && arg == "--json" {

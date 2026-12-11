@@ -72,6 +72,144 @@ def check_enclosure_axis(cli, stream):
         assert rejected.returncode == 2 and "--enclosure-axis" in rejected.stdout, rejected
 
 
+def write_lvs_goldens(directory):
+    def deck(cell, pins, devices):
+        lines = [f".SUBCKT {cell} {' '.join(pins)}"]
+        lines.extend(
+            f"Mref{i} {d} {g} {s} {b} {model} W={width} L={length}"
+            for i, (d, g, s, b, model, width, length) in enumerate(devices)
+        )
+        return "\n".join(lines + [f".ENDS {cell}", ""])
+
+    def inverter(g, d):
+        return [
+            (d, g, "GND", "GND", "NMOS", "0.001m", "200n"),
+            (d, g, "VDD", "VDD", "PMOS", "1.2u", "2e-7"),
+        ]
+
+    supply = ["VDD", "GND"]
+    # Use the opposite D/S orientation for one device in the inverter.
+    inv = inverter("IN", "OUT")
+    d, g, s, b, model, w, l = inv[0]
+    inv[0] = (s, g, d, b, model, w, l)
+    nand = [
+        ("Y", "A", "VDD", "VDD", "PMOS", "1.2u", "350n"),
+        ("Y", "B", "VDD", "VDD", "PMOS", "1.2u", "350n"),
+        ("Y", "B", "series", "GND", "NMOS", "1u", "350n"),
+        ("series", "A", "GND", "GND", "NMOS", "1u", "350n"),
+    ]
+    nodes = ["OSC_OUT", "phase1", "phase2", "phase3", "phase4"]
+    ring = [
+        device
+        for i, node in enumerate(nodes)
+        for device in inverter(node, nodes[(i + 1) % len(nodes)])
+    ]
+    sram = []
+    for row in range(4):
+        for col in range(4):
+            q, qb = f"q{row}_{col}", f"qb{row}_{col}"
+            sram.extend([
+                (q, qb, "VDD", "VDD", "PMOS", "900n", "200n"),
+                (q, qb, "GND", "GND", "NMOS", "1.2u", "200n"),
+                (qb, q, "VDD", "VDD", "PMOS", "900n", "200n"),
+                (qb, q, "GND", "GND", "NMOS", "1.2u", "200n"),
+                (q, f"WL{row}", f"BL{col}", "GND", "NMOS", "650n", "200n"),
+                (qb, f"WL{row}", f"BLB{col}", "GND", "NMOS", "650n", "200n"),
+            ])
+    decks = {
+        "inverter": deck("INV", ["IN", "OUT", *supply], inv),
+        "nand2": deck("NAND2_X1", [*supply, "A", "B", "Y"], nand),
+        "ring oscillator": deck("RING_OSC_5_TOP", [*supply, "OSC_OUT"], ring),
+        "SRAM 4x4 6T": deck("SRAM_4X4_6T",
+                            [*supply, *(f"{pin}{i}" for i in range(4) for pin in ("WL", "BL", "BLB"))],
+                            sram),
+    }
+    for name, text in decks.items():
+        (directory / f"{name} reference.spice").write_text(text, encoding="utf-8")
+    inv_deck = decks["inverter"]
+    (directory / "wide inverter.spice").write_text(inv_deck.replace("W=0.001m", "W=1.25u"),
+                                                  encoding="utf-8")
+    (directory / "multiple cells.spice").write_text(decks["nand2"] + inv_deck, encoding="utf-8")
+    (directory / "invalid utf8.spice").write_bytes(b"\xff")
+
+
+def write_lvs_faults(directory):
+    result = run("node", "tools/oracle/mbt_runner.mjs", "--cmd", "1",
+                 "--in", str(directory / "inverter.gds"))
+    assert result.returncode == 0, result
+    spec = json.loads(result.stdout)
+    cell, = spec["cells"]
+    elements = cell["elements"]
+    (gate_via,) = (element for element in elements if element["kind"] == "boundary"
+                   and element["layer"] == 8 and [750, 2050] in element["points"])
+    metal_bridge = {
+        "kind": "boundary", "layer": 9, "datatype": 0,
+        "points": [[850, 2040], [1150, 2040], [1150, 2160], [850, 2160], [850, 2040]],
+    }
+    source = directory / "lvs layout.json"
+    for fault, shapes in (("open", [element for element in elements if element is not gate_via]),
+                          ("short", [*elements, metal_bridge])):
+        cell["elements"] = shapes
+        source.write_text(json.dumps(spec), encoding="utf-8")
+        result = run("node", "tools/oracle/mbt_runner.mjs", "--cmd", "3",
+                     "--in", str(source), "--out", str(directory / f"inverter {fault}.gds"))
+        assert result.returncode == 0, result
+
+
+def check_lvs(cli, directory):
+    def invoke(*args):
+        return run(*cli, "--", "lvs", *map(str, args))
+
+    golden = directory / "inverter reference.spice"
+    inverter = directory / "inverter.gds"
+    for layout, count in (("inverter", 2), ("nand2", 4), ("ring oscillator", 10), ("SRAM 4x4 6T", 96)):
+        result = invoke("--json", directory / f"{layout}.gds", directory / f"{layout} reference.spice")
+        assert result.returncode == 0, result
+        report = json.loads(result.stdout)
+        assert report["ok"] and report["status"] == "Clean" and not report["issues"], report
+        assert report["layout_devices"] == report["schematic_devices"] == count, report
+
+    explicit = invoke("--cell", "INV", "--schematic-cell", "inv", "--",
+                      inverter, directory / "multiple cells.spice")
+    assert explicit.returncode == 0 and "LVS Clean (INV / INV)" in explicit.stdout, explicit
+    for fault in ("open", "short"):
+        result = invoke("--json", directory / f"inverter {fault}.gds", golden)
+        assert result.returncode == 3, result
+        report = json.loads(result.stdout)
+        assert report["ok"] and report["status"] == "Mismatch", report
+        assert report["layout_devices"] == report["schematic_devices"] == 2, report
+        assert fault.capitalize() in {issue["kind"] for issue in report["issues"]}, report
+
+    result = invoke("--json", inverter, directory / "wide inverter.spice")
+    assert result.returncode == 3, result
+    report = json.loads(result.stdout)
+    assert report["ok"] and report["status"] == "Mismatch", report
+    (dimension,) = (issue for issue in report["issues"] if issue["kind"] == "Dimension")
+    assert dimension["parameter"].upper() == "W", dimension
+    assert abs(dimension["measured"] - 1e-6) < 1e-15, dimension
+    assert abs(dimension["expected"] - 1.25e-6) < 1e-15, dimension
+
+    for args, diagnostic in (
+        ((inverter, directory / "absent.spice"), "Cannot read schematic"),
+        ((inverter, directory / "invalid utf8.spice"), "UTF-8"),
+        ((inverter, directory / "multiple cells.spice"), "Cannot parse schematic"),
+        ((directory / "broken.gds", golden), "Cannot decode layout"),
+        (("--cell", "ABSENT", inverter, golden), "Cannot extract layout"),
+    ):
+        result = invoke("--json", *args)
+        assert result.returncode == 1, result
+        report = json.loads(result.stdout)
+        assert not report["ok"] and diagnostic in report["error"], report
+
+    for args in ((inverter,), ("--cell",), ("--schematic-cell", "--", inverter, golden),
+                 ("--cell", "INV", "--cell", "INV", inverter, golden)):
+        result = invoke("--json", *args)
+        assert result.returncode == 2, result
+        assert json.loads(result.stdout)["ok"] is False, result
+    result = invoke("--help")
+    assert result.returncode == 0 and "Usage: gds_cli lvs" in result.stdout, result
+
+
 def check_target(target, directory):
     cli = ["moon", "-C", "examples/gds_cli", "run", "--deny-warn", "--target", target, "."]
     stream = directory / "ring oscillator.gds"
@@ -88,6 +226,7 @@ def check_target(target, directory):
     assert top["drc"]["enclosure_axis"] == "both"
     assert set(top["netlist"]["isolated_net_ids"]) <= {net["id"] for net in top["netlist"]["nets"]}
     check_enclosure_axis(cli, directory / "axis.gds")
+    check_lvs(cli, directory)
     result = run(*cli, "--", str(stream))
     assert result.returncode == 0 and "RING_OSC_5_LIB" in result.stdout, result.stderr
     result = run(*cli, "--", "--json", str(directory / "absent.gds"))
@@ -116,7 +255,7 @@ def check_target(target, directory):
         assert analysis["geometry"]["bbox_area_um2"] > 0
         assert all(layer["union_area_um2"] > 0 for layer in analysis["geometry"]["layers"])
     print(f"{target}: GDS text/JSON, directional enclosure and isolated nets, 2 SKY130 layouts, "
-          "malformed input, and 112 MOS in four SPICE decks verified")
+          "malformed input, 112 MOS in four SPICE decks, and LVS verified")
 
 
 def main():
@@ -134,6 +273,8 @@ def main():
                           "--out", str(directory / f"{name}.gds"))
             assert fixture.returncode == 0, fixture.stderr
         (directory / "broken.gds").write_bytes(b"\x00\x06")
+        write_lvs_goldens(directory)
+        write_lvs_faults(directory)
         for target in args.targets:
             check_target(target, directory)
 

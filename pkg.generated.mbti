@@ -59,6 +59,8 @@ pub fn extract_mos_gates(GdsLibrary, String, active_layer? : (Int32, Int32), pol
 
 pub fn extract_nets(GdsLibrary, String, rules? : Array[StackConnectRule]) -> NetlistReport raise GdsError
 
+pub fn extract_spice_subckt(GdsLibrary, String, ports? : Array[String]?, pmos_bulk? : String, nmos_bulk? : String, pmos_model? : String, nmos_model? : String) -> SpiceSubcircuit raise GdsError
+
 pub fn filter_library_layers(GdsLibrary, Array[(Int32, Int32)]) -> GdsLibrary
 
 pub fn find_cycles(GdsLibrary) -> Array[Array[String]]
@@ -74,6 +76,10 @@ pub fn inspect_records(Bytes, offset? : Int32, limit? : Int32) -> (Int32, Array[
 pub fn is_orthogonal_polygon(Array[Point]) -> Bool
 
 pub fn is_orthogonal_polygon_f(Array[PointF]) -> Bool
+
+pub fn lvs_compare(SpiceSubcircuit, SpiceSubcircuit, relative_tolerance? : Double, absolute_tolerance_m? : Double) -> LvsReport raise GdsError
+
+pub fn parse_spice_subckt(String, cell? : String?) -> SpiceSubcircuit raise GdsError
 
 pub fn path_to_polygon(Path, round_segments? : Int32) -> Array[PointF]
 
@@ -399,6 +405,45 @@ pub struct LayerDensityStat {
 }
 
 #derive(Eq, @debug.Debug)
+pub struct LvsIssue {
+  kind : LvsIssueKind
+  message : String
+  layout_device : String?
+  schematic_device : String?
+  parameter : String?
+  measured : Double?
+  expected : Double?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum LvsIssueKind {
+  DeviceCount
+  PortMismatch
+  Open
+  Short
+  Polarity
+  ModelMismatch
+  Dimension
+  Topology
+  SearchLimit
+}
+
+#derive(Eq, @debug.Debug)
+pub struct LvsReport {
+  status : LvsStatus
+  layout_devices : Int32
+  schematic_devices : Int32
+  issues : Array[LvsIssue]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum LvsStatus {
+  Clean
+  Mismatch
+  Inconclusive
+}
+
+#derive(Eq, @debug.Debug)
 pub struct MosGate {
   id : Int32
   kind : String
@@ -598,6 +643,28 @@ pub(all) enum Severity {
   Error
   Warning
 }
+
+#derive(Eq, @debug.Debug)
+pub struct SpiceMos {
+  name : String
+  drain : String
+  gate : String
+  source : String
+  bulk : String
+  model : String
+  width_m : Double
+  length_m : Double
+}
+pub fn SpiceMos::new(String, String, String, String, String, String, Double, Double) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct SpiceSubcircuit {
+  name : String
+  ports : Array[String]
+  port_nodes : Array[String]
+  devices : Array[SpiceMos]
+}
+pub fn SpiceSubcircuit::new(String, Array[String], Array[SpiceMos], port_nodes? : Array[String]?) -> Self
 
 #derive(Eq, @debug.Debug)
 pub struct Sref {

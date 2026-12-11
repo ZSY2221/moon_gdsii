@@ -1,6 +1,7 @@
 import {
   "ZSY2221/gdsii",
   "moonbitlang/core/debug",
+  "moonbitlang/core/encoding/utf8",
   "moonbitlang/core/env",
   "moonbitlang/x/fs",
 }

@@ -484,6 +484,15 @@ fn closest_pt_on_seg(p : PointF, a : PointF, b : PointF) -> (Double, PointF) {
   let dx = b.x - a.x
   let dy = b.y - a.y
   let l2 = dx * dx + dy * dy
+  if dx == 0.0 || dy == 0.0 {
+    let q = PointF::new(
+      p.x.max(a.x.min(b.x)).min(a.x.max(b.x)),
+      p.y.max(a.y.min(b.y)).min(a.y.max(b.y)),
+    )
+    let px = p.x - q.x
+    let py = p.y - q.y
+    return ((px * px + py * py).sqrt(), q)
+  }
   if l2 <= 1.0e-12 {
     let d = ((p.x - a.x) * (p.x - a.x) + (p.y - a.y) * (p.y - a.y)).sqrt()
     return (d, a)
@@ -590,11 +599,14 @@ fn rect_enclosed_by_polygon(
 ///
 /// ```mbt check
 /// test {
-///   let rep = @gdsii.check_drc(@gdsii.sample_ring_oscillator(), "RING_OSC_5_TOP")
+///   let rep = @gdsii.check_drc_flat(
+///     @gdsii.sample_ring_oscillator(),
+///     "RING_OSC_5_TOP",
+///   )
 ///   inspect(rep.violation_count, content="0")
 /// }
 /// ```
-pub fn check_drc(
+pub fn check_drc_flat(
   lib : GdsLibrary,
   cell_name : String,
   rules~ : Array[DrcRule] = default_cmos_drc_rules(),
@@ -604,6 +616,15 @@ pub fn check_drc(
     cell_name,
     options=FlattenOptions::new(allow_dangling=true, break_cycles=true),
   )
+  let layers = drc_rule_layers(rules)
+  let scan = scan_drc(flat.polygons, rules, layers)
+  drc_report(cell_name, rules, scan.applied, scan.approximate, scan.hits)
+}
+
+///|
+fn drc_rule_layers(
+  rules : Array[DrcRule],
+) -> Map[(Int32, Int32), Bool] raise GdsError {
   let rule_layers : Map[(Int32, Int32), Bool] = Map([])
   for rule in rules {
     if rule.threshold_dbu < 0 {
@@ -616,9 +637,34 @@ pub fn check_drc(
       rule_layers[(rule.enclosing_layer, rule.enclosing_datatype)] = true
     }
   }
+  rule_layers
+}
+
+///|
+priv struct DrcHit {
+  rule : Int32
+  first : BBox
+  second : BBox
+  violation : DrcViolation
+}
+
+///|
+priv struct DrcScan {
+  applied : Array[Bool]
+  approximate : Array[Bool]
+  hits : Array[DrcHit]
+  work : Int32
+}
+
+///|
+fn scan_drc(
+  polys : Array[FlatPolygon],
+  rules : Array[DrcRule],
+  rule_layers : Map[(Int32, Int32), Bool],
+) -> DrcScan raise GdsError {
   let raw_by_layer : Map[(Int32, Int32), Array[(Int32, Array[PointF], BBox)]] = Map([],
   )
-  for idx, poly in flat.polygons {
+  for idx, poly in polys {
     let key = (poly.layer, poly.datatype)
     if rule_layers.contains(key) && BBox::from_points(poly.points) is Some(bb) {
       match raw_by_layer.get(key) {
@@ -664,7 +710,15 @@ pub fn check_drc(
     }
     sources.query(bounds, pad=1.0e-4)
   }
-  let violations : Array[DrcViolation] = []
+  let hits : Array[DrcHit] = []
+  fn emit(
+    rule : Int32,
+    first : BBox,
+    second : BBox,
+    violation : DrcViolation,
+  ) -> Unit {
+    hits.push({ rule, first, second, violation, })
+  }
   let mut work = 0
   fn spend(count : Int32) -> Unit raise GdsError {
     work = work + count
@@ -674,15 +728,15 @@ pub fn check_drc(
       )
     }
   }
-  let approximate_rules : Array[String] = []
-  let mut rules_applied = 0
-  for rule in rules {
+  let applied = Array::make(rules.length(), false)
+  let approximate_rules = Array::make(rules.length(), false)
+  for rule_index, rule in rules {
     let key = (rule.layer, rule.datatype)
     guard merged_by_layer.get(key) is Some((items, index)) else { continue }
     if items.is_empty() {
       continue
     }
-    rules_applied = rules_applied + 1
+    applied[rule_index] = true
     let thresh = rule.threshold_dbu.to_double()
     let mut approximate = items.any(fn(item) { !item.snappable })
     match rule.kind {
@@ -695,7 +749,7 @@ pub fn check_drc(
             spend,
           )
           if w < thresh - 1.0e-6 {
-            violations.push({
+            emit(rule_index, item.bbox, item.bbox, {
               rule_name: rule.rule_name,
               kind: MinWidth,
               layer: rule.layer,
@@ -738,7 +792,7 @@ pub fn check_drc(
                   combined_idx.push(oi)
                 }
               }
-              violations.push({
+              emit(rule_index, item_a.bbox, item_b.bbox, {
                 rule_name: rule.rule_name,
                 kind: MinSpacing,
                 layer: rule.layer,
@@ -847,7 +901,7 @@ pub fn check_drc(
               AlongX => "X extension"
               AlongY => "Y extension"
             }
-            violations.push({
+            emit(rule_index, vb, vb, {
               rule_name: rule.rule_name,
               kind: Enclosure,
               layer: rule.layer,
@@ -873,16 +927,37 @@ pub fn check_drc(
         }
       }
     }
-    if approximate {
+    approximate_rules[rule_index] = approximate
+  }
+  { applied, approximate: approximate_rules, hits, work, }
+}
+
+///|
+fn drc_report(
+  cell_name : String,
+  rules : Array[DrcRule],
+  applied : Array[Bool],
+  approximate : Array[Bool],
+  hits : Array[DrcHit],
+) -> DrcReport {
+  let approximate_rules : Array[String] = []
+  for i, rule in rules {
+    if approximate[i] {
       approximate_rules.push(rule.rule_name)
     }
   }
   {
     cell_name,
     rules_checked: rules.length(),
-    rules_applied,
-    violation_count: violations.length(),
-    violations,
+    rules_applied: applied.fold(init=0, fn(total, used) {
+      if used {
+        total + 1
+      } else {
+        total
+      }
+    }),
+    violation_count: hits.length(),
+    violations: hits.map(fn(hit) { hit.violation }),
     approximate_rules,
   }
 }

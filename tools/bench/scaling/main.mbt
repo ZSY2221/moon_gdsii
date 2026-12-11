@@ -14,12 +14,8 @@ fn array_fixture(side : Int32, defects : Bool) -> @gdsii.GdsLibrary {
     ),
   ]
   if defects {
-    elements.push(
-      Boundary(@gdsii.Boundary::rect(7, 0, -5000, -5000, -4960, -4600)),
-    )
-    elements.push(
-      Boundary(@gdsii.Boundary::rect(7, 0, -4920, -5000, -4700, -4600)),
-    )
+    elements.push(Boundary(@gdsii.Boundary::rect(7, 0, -460, 0, -420, 400)))
+    elements.push(Boundary(@gdsii.Boundary::rect(7, 0, -740, 0, -500, 400)))
     elements.push(
       Boundary(@gdsii.Boundary::rect(6, 0, -7000, -7000, -6900, -6900)),
     )
@@ -121,6 +117,25 @@ fn run() -> Unit raise @gdsii.GdsError {
   let drc = @gdsii.check_drc(decoded, "ARRAY")
   if defects && drc.violations.is_empty() {
     abort("defect fixture produced no violations")
+  }
+  if args.contains("--paired") {
+    let flat_drc = @gdsii.check_drc_flat(decoded, "ARRAY")
+    guard flat_drc == drc else {
+      abort("flat and hierarchical DRC reports differ")
+    }
+    let bench = @bench.Bench()
+    if !verify_only {
+      bench.bench(name="flat_drc", count=9, () => {
+        bench.keep(try! @gdsii.check_drc_flat(decoded, "ARRAY"))
+      })
+      bench.bench(name="hierarchical_drc", count=9, () => {
+        bench.keep(try! @gdsii.check_drc_hierarchical(decoded, "ARRAY"))
+      })
+    }
+    println(
+      "{\"polygons\":\{flat.polygons.length()},\"violations\":\{drc.violation_count},\"timings\":\{bench.dump_summaries()}}",
+    )
+    return
   }
   if drc_only {
     let drc_report = Json::string(@debug.to_string(drc)).stringify()

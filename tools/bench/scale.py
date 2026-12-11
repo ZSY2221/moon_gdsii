@@ -66,6 +66,7 @@ def main():
     parser.add_argument("--drc-only", action="store_true", help="time only DRC and compare full DRC reports")
     parser.add_argument("--defects", action="store_true", help="add width, spacing and enclosure faults")
     parser.add_argument("--verify-only", action="store_true", help="compare DRC reports without timing them")
+    parser.add_argument("--paired", action="store_true", help="compare flat and hierarchical DRC in the same build")
     config = parser.parse_args()
     args = [] if config.mode == "standard" else [f"--{config.mode}"]
     stream = config.mode == "stream"
@@ -78,6 +79,27 @@ def main():
         args.append("--defects")
     if config.verify_only:
         args.append("--verify-only")
+    if config.paired:
+        if stream:
+            parser.error("--paired requires an array fixture")
+        reports = collect(ROOT, [*args, "--paired"])
+        counts = ("polygons", "violations")
+        reference = {field: reports["native"][field] for field in counts}
+        data = bytes.fromhex(moon(ROOT, "native", *args, "--fixture"))
+        pairs = {}
+        for target, report in reports.items():
+            if any(report[field] != reference[field] for field in counts):
+                raise RuntimeError(f"Different analysis counts for {target}: {report}")
+            if not config.verify_only:
+                flat, hierarchical = (sample["median"] for sample in report["timings"])
+                pairs[target] = {"flat_us": flat, "hierarchical_us": hierarchical,
+                                 "speedup": flat / hierarchical}
+        result = {"mode": config.mode, "counts": reference, "paired": pairs,
+                  "fixture_sha256": hashlib.sha256(data).hexdigest()}
+        if not config.skip_gdstk:
+            result["gdstk_us"] = gdstk_timings(data, False, reference["polygons"])
+        print(json.dumps(result, indent=2))
+        return
     with tempfile.TemporaryDirectory(prefix="gdsii-before-") as temporary:
         base = Path(temporary)
         archive = subprocess.check_output(
@@ -92,6 +114,11 @@ def main():
             entries.extractall(base, filter="data")
         shutil.copytree(ROOT / "tools/bench/scaling", base / "tools/bench/scaling",
                         dirs_exist_ok=True, ignore=shutil.ignore_patterns("_build"))
+        baseline_driver = base / "tools/bench/scaling/main.mbt"
+        driver = baseline_driver.read_text()
+        start = driver.index('  if args.contains("--paired") {')
+        end = driver.index('  if drc_only {', start)
+        baseline_driver.write_text(driver[:start] + driver[end:])
         data = bytes.fromhex(moon(ROOT, "native", *args, "--fixture"))
         if data != bytes.fromhex(moon(base, "native", *args, "--fixture")):
             raise RuntimeError("Base and candidate fixtures are not identical")

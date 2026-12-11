@@ -34,9 +34,16 @@ pub fn Transform2D::from_gds(
   }
   let m = mag.unwrap_or(1.0)
   let deg = angle_deg.unwrap_or(0.0)
-  let rad = deg * @math.PI / 180.0
-  let cos_a = @math.cos(rad)
-  let sin_a = @math.sin(rad)
+  let (cos_a, sin_a) = match deg % 360.0 {
+    0.0 => (1.0, 0.0)
+    90.0 | -270.0 => (0.0, 1.0)
+    180.0 | -180.0 => (-1.0, 0.0)
+    270.0 | -90.0 => (0.0, -1.0)
+    _ => {
+      let rad = deg * @math.PI / 180.0
+      (@math.cos(rad), @math.sin(rad))
+    }
+  }
   let sx = m
   let sy = if reflect { -m } else { m }
   {
@@ -544,6 +551,63 @@ priv struct FlattenFrame {
 }
 
 ///|
+priv struct FlattenWork {
+  instances : Int32
+  elements : Int32
+  vertices : Int32
+  depth : Int32
+  translation_safe : Bool
+}
+
+///|
+fn identity_placement() -> PlacedTransform {
+  { affine: Transform2D::identity(), mag: 1.0, angle: 0.0, mirrored: false, }
+}
+
+///|
+fn indexed_cells(lib : GdsLibrary) -> Map[String, GdsCell] {
+  let cells : Map[String, GdsCell] = Map([])
+  for cell in lib.cells {
+    if !cells.contains(cell.name) {
+      cells[cell.name] = cell
+    }
+  }
+  cells
+}
+
+///|
+fn array_origin(a : Aref, index : Int64) -> PointF {
+  let col = index / a.rows.to_int64()
+  let row = index % a.rows.to_int64()
+  fn offset(start : Int32, end : Int32, count : Int32, step : Int64) -> Double {
+    let delta = end.to_int64() - start.to_int64()
+    if delta % count.to_int64() == 0L {
+      (delta / count.to_int64() * step).to_double()
+    } else {
+      step.to_double() / count.to_double() * delta.to_double()
+    }
+  }
+  PointF::new(
+    a.origin.x.to_double() +
+    offset(a.origin.x, a.col_end.x, a.cols, col) +
+    offset(a.origin.x, a.row_end.x, a.rows, row),
+    a.origin.y.to_double() +
+    offset(a.origin.y, a.col_end.y, a.cols, col) +
+    offset(a.origin.y, a.row_end.y, a.rows, row),
+  )
+}
+
+///|
+fn PlacedTransform::translation_safe(self : PlacedTransform) -> Bool {
+  self.mag == 1.0 &&
+  self.angle % 90.0 == 0.0 &&
+  fits_int32(self.affine.tx) &&
+  fits_int32(self.affine.ty) &&
+  self.affine.tx == self.affine.tx.round() &&
+  self.affine.ty == self.affine.ty.round()
+}
+
+///|
 /// Flattens `cell_name` into world-space DBU polygons and text labels,
 /// resolving `SREF` and `AREF` transforms, catching cyclic references, and
 /// optionally converting PATH centerlines to polygon outlines.
@@ -569,24 +633,24 @@ pub fn flatten_cell(
   cell_name : String,
   options~ : FlattenOptions = FlattenOptions::default(),
 ) -> FlattenedCell raise GdsError {
-  let cell_map : Map[String, GdsCell] = Map([])
-  for c in lib.cells {
-    if !cell_map.contains(c.name) {
-      cell_map[c.name] = c
-    }
+  let cell_map = indexed_cells(lib)
+  guard cell_map.get(cell_name) is Some(root) else {
+    raise GdsError::DanglingReference("<root>", cell_name)
   }
-  let root = match cell_map.get(cell_name) {
-    Some(cell) => cell
-    None => raise GdsError::DanglingReference("<root>", cell_name)
-  }
-  let identity : PlacedTransform = {
-    affine: Transform2D::identity(),
-    mag: 1.0,
-    angle: 0.0,
-    mirrored: false,
-  }
+  flatten_cell_placed(cell_map, root, options, identity_placement(), false).0
+}
+
+///|
+fn flatten_cell_placed(
+  cell_map : Map[String, GdsCell],
+  root : GdsCell,
+  options : FlattenOptions,
+  placement : PlacedTransform,
+  track_work : Bool,
+) -> (FlattenedCell, FlattenWork) raise GdsError {
+  let cell_name = root.name
   let stack : Array[FlattenFrame] = [
-    { cell: root, transform: identity, element: 0, array_instance: 0L, },
+    { cell: root, transform: placement, element: 0, array_instance: 0L, },
   ]
   let active : Map[String, Int32] = Map([])
   active[cell_name] = 0
@@ -597,6 +661,8 @@ pub fn flatten_cell(
   let mut instances = 1
   let mut elements = 0
   let mut vertices = 0
+  let mut depth = 1
+  let mut translation_safe = !track_work || placement.translation_safe()
   fn emit(
     layer : Int32,
     datatype : Int32,
@@ -625,6 +691,7 @@ pub fn flatten_cell(
     transform : PlacedTransform,
   ) -> Unit raise GdsError {
     if active.get(name) is Some(start) {
+      translation_safe = false
       if options.break_cycles {
         return
       }
@@ -636,6 +703,7 @@ pub fn flatten_cell(
       raise GdsError::CyclicReference(cycle)
     }
     guard cell_map.get(name) is Some(cell) else {
+      translation_safe = false
       if options.allow_dangling {
         return
       }
@@ -652,6 +720,10 @@ pub fn flatten_cell(
       )
     }
     instances = instances + 1
+    if track_work {
+      depth = depth.max(stack.length() + 1)
+      translation_safe = translation_safe && transform.translation_safe()
+    }
     active[name] = stack.length()
     stack.push({ cell, transform, element: 0, array_instance: 0L, })
   }
@@ -688,22 +760,16 @@ pub fn flatten_cell(
         frame.array_instance = 0L
         frame.element = frame.element + 1
       }
-      let col = (index / a.rows.to_int64()).to_double() / a.cols.to_double()
-      let row = (index % a.rows.to_int64()).to_double() / a.rows.to_double()
-      let x = a.origin.x.to_double()
-      let y = a.origin.y.to_double()
-      let origin = PointF::new(
-        x +
-        col * (a.col_end.x.to_double() - x) +
-        row * (a.row_end.x.to_double() - x),
-        y +
-        col * (a.col_end.y.to_double() - y) +
-        row * (a.row_end.y.to_double() - y),
-      )
       follow(
         a.sname,
         cname,
-        place_reference(placement, a.strans, a.mag, a.angle, origin),
+        place_reference(
+          placement,
+          a.strans,
+          a.mag,
+          a.angle,
+          array_origin(a, index),
+        ),
       )
       continue
     }
@@ -764,7 +830,10 @@ pub fn flatten_cell(
       Aref(_) | Node(_) => ()
     }
   }
-  { name: cell_name, polygons, texts, bbox, }
+  (
+    { name: cell_name, polygons, texts, bbox, },
+    { instances, elements, vertices, depth, translation_safe, },
+  )
 }
 
 ///|

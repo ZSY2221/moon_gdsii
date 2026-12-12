@@ -4,7 +4,7 @@ Both offline engines expose `reset_in()`, `push_in(byte)`, `run_cmd(command, arg
 
 ## Layout and request framing
 
-Commands 17–21 accept a four-byte big-endian unsigned length, a UTF-8 JSON options object of that length, and GDSII bytes. To reuse a layout, open it once with command 14 and raw GDSII bytes. Use commands 117–121 with the same framing and omit the trailing GDSII bytes. Close the session with command 15. A failed open clears the previous decoded library.
+Commands 17–21 accept a four-byte big-endian unsigned length, a UTF-8 JSON options object of that length, and GDSII bytes. To reuse a layout, open it once with command 14 and raw GDSII bytes. Use commands 117–121 with the same framing and omit the trailing GDSII bytes. Commands 117–121 reject trailing bytes. Invalid UTF-8 in the options object also returns code 1. Close the session with command 15. A failed open clears the previous decoded library.
 
 Use the string `cell` to select a cell by name. When omitted, `arg0` selects a zero-based index into the cells returned by command 1 or 14. `arg1` and `arg2` are unused for these commands.
 
@@ -23,8 +23,29 @@ A successful request returns code 0 and `"ok": true`, including comparisons that
 The LVS export and verification commands use the demo CMOS stack. The included SKY130 layout is a stream and geometry example. To generate its original bytes, call command 4 with `arg0 = 6` and empty input. The fixture name is `sky130_fd_sc_hd__nand2_1`. Its source, Apache-2.0 terms, and SHA-256 are recorded in [Third-party notices](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/THIRD_PARTY_NOTICES.md).
 
 
+## LVS comparison (18 / 118)
+
+Pass exactly one of `schematic` (SPICE text) and `golden` (case-insensitive `inv` or `nand2`). Use `schematic_cell` to choose a top-level definition when the deck has more than one. Nested X calls bind by port order. The Bridge always folds parallel MOS devices and does not expose `merge_parallel_mos`. Unknown options are ignored.
+
+Both tolerances must be finite nonnegative numbers. The defaults are `relative_tolerance = 0.01` and `absolute_tolerance_m = 1e-12`. For W and L, the allowed error is `absolute_tolerance_m + relative_tolerance × reference`.
+
+A successful comparison returns `ok`, `cell`, `schematic_cell`, `status`, `layout_devices`, `schematic_devices`, and `issues`. The two cell names identify the selected layout and schematic. Device counts reflect folding unless the input exceeds the pre-comparison limit. `Clean`, `Mismatch`, and `Inconclusive` all use code 0. Invalid SPICE or invalid arguments use code 1.
+
+| Field in each issue | Type and meaning |
+| --- | --- |
+| `kind` | `DeviceCount`, `PortMismatch`, `Open`, `Short`, `Polarity`, `ModelMismatch`, `Dimension`, `Topology`, or `SearchLimit` |
+| `message` | Diagnostic string |
+| `layout_device`, `schematic_device` | Representative name or null. Nested schematic names include the instance path. |
+| `layout_members`, `schematic_members` | Arrays of all contributing names in traversal order, including the representative. A single device has one name. An issue without a device has an empty array on that side. |
+| `parameter` | `W`, `L`, or null |
+| `measured`, `expected` | Numbers or null. Dimensions are in metres and folded W is the sum across members. Count diagnostics use counts. |
+
 ## RC summary schema
 
-`report` contains `cell_name`, `net_count`, `nets`, `unmodeled_layers` as layer/datatype pairs, `ambiguous_ports`, `incomplete_diffusion`, and `approximate_geometry`. Each net has `id`, `name`, `ports`, `layers`, `length_um`, `area_um2`, `perimeter_um`, `ground_cap_ff`, `series_ohm` for sheet resistance, `via_ohm`, and `delay_ps`. A layer additionally has `layer`, `datatype`, and `via_count`. The delay estimate is `(series_ohm + via_ohm) × ground_cap_ff / 1000`.
+`report` contains `cell_name`, `net_count`, `nets`, `spef_names`, `unmodeled_layers` as layer/datatype pairs, `ambiguous_ports`, `incomplete_diffusion`, and `approximate_geometry`. Each net has `id`, `name`, `ports`, `layers`, `length_um`, `area_um2`, `perimeter_um`, `ground_cap_ff`, `series_ohm` for sheet resistance, `via_ohm`, and `delay_ps`. The delay estimate is `(series_ohm + via_ohm) × ground_cap_ff / 1000`.
+
+Each `nets[].layers[]` entry contains exactly `layer`, `datatype`, `length_um`, `area_um2`, `perimeter_um`, `ground_cap_ff`, `series_ohm`, `via_count`, and `via_ohm`. It has no `id`, `name`, `ports`, or `delay_ps`.
+
+Each `spef_names[]` entry pairs the original `net_id`, `net_name`, and nullable `port` with a `spef_id` such as `*1` and its final `identifier` in `*NAME_MAP`. The first port identifies the net in `*D_NET`. A portless net has one entry with a null port. An empty report has an empty mapping and null `spef`.
 
 SPEF exports a grounded capacitor and a series resistance per net. Unambiguous top-cell text labels become bidirectional ports. Identifier characters outside ASCII letters, digits and underscore are replaced with underscores and collisions receive suffixes. Net sections without ports omit `*CONN`, and a design without ports omits `*PORTS`. The MoonBit API supports custom process coefficients and layer stacks through `extract_pex`.

@@ -2,6 +2,35 @@
 const PEX_USAGE = "Usage: gds_cli pex [--cell NAME] [--json] [--spef OUTPUT.spef] [--] FILE.gds"
 
 ///|
+#cfg(target="js")
+extern "js" fn pex_output_conflicts(
+  input : String,
+  output : String,
+  _bytes : Bytes,
+) -> Bool =
+  #| (input, output, _) => {
+  #|   try {
+  #|     const fs = process.getBuiltinModule("fs");
+  #|     const a = fs.statSync(input, {bigint: true});
+  #|     const b = fs.statSync(output, {bigint: true});
+  #|     return a.dev === b.dev && a.ino === b.ino;
+  #|   } catch { return true; }
+  #| }
+
+///|
+/// x/fs exposes no file IDs on these targets. An alias must read back
+/// the input bytes. Fail closed for unreadable or identical destinations.
+#cfg(not(target="js"))
+fn pex_output_conflicts(
+  _input : String,
+  output : String,
+  bytes : Bytes,
+) -> Bool {
+  let previous = @fs.read_file_to_bytes(output) catch { _ => return true }
+  previous == bytes
+}
+
+///|
 fn run_pex_cli(args : ArrayView[String]) -> Int32 {
   let mut json = false
   for arg in args {
@@ -69,7 +98,8 @@ fn run_pex_cli(args : ArrayView[String]) -> Int32 {
     print_cli_error("", PEX_USAGE, json)
     return 2
   }
-  if output == Some(path) {
+  if output is Some(file) &&
+    @path.Path(file).normalize() == @path.Path(path).normalize() {
     print_cli_error(
       path, "SPEF output must use a different path from the layout", json,
     )
@@ -122,7 +152,13 @@ fn run_pex_cli(args : ArrayView[String]) -> Int32 {
       }
     }
     match output {
-      Some(file) =>
+      Some(file) => {
+        if @fs.path_exists(file) && pex_output_conflicts(path, file, bytes) {
+          print_cli_error(
+            path, "SPEF output must be distinct from the layout", json,
+          )
+          return 2
+        }
         @fs.write_string_to_file(file, spef) catch {
           error => {
             print_cli_error(
@@ -133,6 +169,7 @@ fn run_pex_cli(args : ArrayView[String]) -> Int32 {
             return 1
           }
         }
+      }
       None => println(spef.strip_suffix("\n").unwrap().to_owned())
     }
   }

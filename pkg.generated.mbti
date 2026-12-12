@@ -30,11 +30,11 @@ pub fn boolean_xor(Array[Array[Point]], Array[Array[Point]]) -> Array[Array[Poin
 
 pub fn build_cell_dag(GdsLibrary) -> CellDag
 
-pub fn check_drc(GdsLibrary, String, rules? : Array[DrcRule]) -> DrcReport raise GdsError
+pub fn check_drc(GdsLibrary, String, rules? : Array[DrcRule], strict_hierarchy? : Bool) -> DrcReport raise GdsError
 
-pub fn check_drc_flat(GdsLibrary, String, rules? : Array[DrcRule]) -> DrcReport raise GdsError
+pub fn check_drc_flat(GdsLibrary, String, rules? : Array[DrcRule], strict_hierarchy? : Bool) -> DrcReport raise GdsError
 
-pub fn check_drc_hierarchical(GdsLibrary, String, rules? : Array[DrcRule]) -> DrcReport raise GdsError
+pub fn check_drc_hierarchical(GdsLibrary, String, rules? : Array[DrcRule], strict_hierarchy? : Bool) -> DrcReport raise GdsError
 
 pub fn clip_flattened_to_library(FlattenedCell, Double, Double, lib_name? : String, clip_bbox? : BBox?) -> GdsLibrary raise GdsError
 
@@ -419,6 +419,8 @@ pub struct LvsIssue {
   message : String
   layout_device : String?
   schematic_device : String?
+  layout_members : Array[String]
+  schematic_members : Array[String]
   parameter : String?
   measured : Double?
   expected : Double?
@@ -561,6 +563,7 @@ pub struct PexReport {
   cell_name : String
   net_count : Int32
   nets : Array[PexNet]
+  spef_names : Array[SpefName]
   unmodeled_layers : Array[(Int32, Int32)]
   ambiguous_ports : Array[String]
   incomplete_diffusion : Bool
@@ -708,6 +711,15 @@ pub fn Region::new(Array[PointF], holes? : Array[Array[PointF]]) -> Self
 pub(all) enum Severity {
   Error
   Warning
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub struct SpefName {
+  net_id : Int32
+  net_name : String
+  port : String?
+  spef_id : String
+  identifier : String
 }
 
 #derive(Eq, @debug.Debug)

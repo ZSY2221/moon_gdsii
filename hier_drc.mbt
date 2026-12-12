@@ -176,7 +176,12 @@ fn try_hier_drc(
   let mut elements = 0
   let mut vertices = 0
   let mut polygons = 0
-  fn add(body : DrcBody, dx : Double, dy : Double, reference : Bool) -> Bool {
+  fn add(
+    body : DrcBody,
+    dx : Double,
+    dy : Double,
+    reference : Bool,
+  ) -> Bool raise GdsError {
     let cost = body.cost
     if reference {
       instances = instances + cost.instances
@@ -184,11 +189,23 @@ fn try_hier_drc(
     }
     elements = elements + cost.elements
     vertices = vertices + cost.vertices
-    guard instances <= 100_000 &&
-      elements <= 1_000_000 &&
-      vertices <= 2_000_000 &&
-      (!reference || cost.depth < 8193) else {
-      return false
+    if instances > 100_000 {
+      raise GdsError::InvalidGeometry(
+        "Hierarchy exceeds 100000 expanded instances",
+      )
+    }
+    if elements > 1_000_000 {
+      raise GdsError::InvalidGeometry(
+        "Hierarchy exceeds 1000000 element visits",
+      )
+    }
+    if vertices > 2_000_000 {
+      raise GdsError::InvalidGeometry(
+        "Flattened geometry exceeds 2000000 vertices",
+      )
+    }
+    if reference && cost.depth >= 8193 {
+      raise GdsError::InvalidGeometry("Hierarchy exceeds depth limit of 8192")
     }
     if body.bounds is Some(bounds) {
       let world = shift_drc_box(bounds, dx, dy)
@@ -248,7 +265,11 @@ fn try_hier_drc(
         }
       Aref(a) if a.cols > 0 && a.rows > 0 => {
         let count = a.cols.to_int64() * a.rows.to_int64()
-        guard count <= (100_000 - instances).to_int64() else { return None }
+        guard count <= (100_000 - instances).to_int64() else {
+          raise GdsError::InvalidGeometry(
+            "AREF " + a.sname + " exceeds the remaining instance budget",
+          )
+        }
         for i = 0L; i < count; i = i + 1L {
           if !add_reference(
               a.sname,
@@ -327,14 +348,16 @@ fn try_hier_drc(
   let applied = Array::make(rules.length(), false)
   let approximate = Array::make(rules.length(), false)
   let hits : Array[DrcHit] = []
-  let mut work = 0L
+  let mut work = 0
   fn append_scan(
     scan : DrcScan,
     dx : Double,
     dy : Double,
     index_of : (Int32) -> Int32,
-  ) -> Unit {
-    work = work + scan.work.to_int64()
+  ) -> Unit raise GdsError {
+    // Cached scans still consume the full budget on every placement.
+    check_drc_budget(work + scan.work, hits.length() + scan.hits.length())
+    work += scan.work
     for i = 0; i < rules.length(); i = i + 1 {
       applied[i] = applied[i] || scan.applied[i]
       approximate[i] = approximate[i] || scan.approximate[i]
@@ -373,7 +396,6 @@ fn try_hier_drc(
       fn(j) { residual[j].0 },
     )
   }
-  guard work <= 8_000_000L else { return None }
   // The flat kernel visits rules, then union polygons in bounding-box
   // order, then spacing partners in the same order.
   hits.sort_by(fn(a, b) {
@@ -394,25 +416,31 @@ fn try_hier_drc(
 /// Checks separated repeated cell bodies once per orientation. Bodies whose
 /// rule-distance halos meet are checked together in world coordinates. Falls
 /// back to the flat engine for unsupported transforms and dense interactions.
+/// Set strict_hierarchy to reject dangling references and cycles.
 pub fn check_drc_hierarchical(
   lib : GdsLibrary,
   cell_name : String,
   rules~ : Array[DrcRule] = default_cmos_drc_rules(),
+  strict_hierarchy~ : Bool = false,
 ) -> DrcReport raise GdsError {
-  let fast = try_hier_drc(lib, cell_name, rules) catch { _ => None }
+  // Only unsupported placements return None. Incomplete bodies are never
+  // cached (translation_safe is false), so strict fallback checks the full tree.
+  let fast = try_hier_drc(lib, cell_name, rules)
   match fast {
     Some(report) => report
-    _ => check_drc_flat(lib, cell_name, rules~)
+    _ => check_drc_flat(lib, cell_name, rules~, strict_hierarchy~)
   }
 }
 
 ///|
 /// Runs Manhattan width, spacing and enclosure checks, using the hierarchy
 /// when repeated cell geometry can be checked independently.
+/// Set strict_hierarchy to reject dangling references and cycles.
 pub fn check_drc(
   lib : GdsLibrary,
   cell_name : String,
   rules~ : Array[DrcRule] = default_cmos_drc_rules(),
+  strict_hierarchy~ : Bool = false,
 ) -> DrcReport raise GdsError {
-  check_drc_hierarchical(lib, cell_name, rules~)
+  check_drc_hierarchical(lib, cell_name, rules~, strict_hierarchy~)
 }

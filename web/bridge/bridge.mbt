@@ -975,6 +975,11 @@ fn write_records_json(
 }
 
 ///|
+fn frame_length(a : Byte, b : Byte, c : Byte, d : Byte) -> Int32 {
+  (a.to_int() << 24) | (b.to_int() << 16) | (c.to_int() << 8) | d.to_int()
+}
+
+///|
 fn parse_framed_payload(
   raw : Bytes,
   use_retained : Bool,
@@ -982,19 +987,14 @@ fn parse_framed_payload(
   if raw.length() < 4 {
     return Err("Export payload too short")
   }
-  let jlen = (raw[0].to_int() << 24) |
-    (raw[1].to_int() << 16) |
-    (raw[2].to_int() << 8) |
-    raw[3].to_int()
+  let jlen = frame_length(raw[0], raw[1], raw[2], raw[3])
   if jlen < 0 || jlen > raw.length() - 4 {
     return Err("Invalid export header length")
   }
-  let opt_txt = @utf8.decode_lossy(raw[4:4 + jlen])
-  let gds_arr : Array[Byte] = Array(capacity=raw.length() - 4 - jlen)
-  for i = 4 + jlen; i < raw.length(); i = i + 1 {
-    gds_arr.push(raw[i])
+  let opt_txt = @utf8.decode(raw[4:4 + jlen]) catch {
+    _ => return Err("Invalid UTF-8 in JSON options")
   }
-  let gds_raw = Bytes::from_array(gds_arr)
+  let gds_raw = if use_retained { b"" } else { raw[4 + jlen:].to_owned() }
   let lib_res : Result[@gdsii.GdsLibrary, @gdsii.GdsError] = Ok(
     decode_input(gds_raw, use_retained),
   ) catch {
@@ -1450,6 +1450,15 @@ fn err_json(msg : String) -> Int32 {
 /// - Command 21 returns parasitic RC estimates and lumped SPEF in framed JSON.
 #export_name("run_cmd")
 pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
+  // Reject stray layout bytes before allocating a second copy of the input.
+  if cmd >= 117 && cmd <= 121 && in_bytes.length() >= 4 {
+    let size = frame_length(in_bytes[0], in_bytes[1], in_bytes[2], in_bytes[3])
+    if size != in_bytes.length() - 4 {
+      return err_json(
+        "Invalid retained frame length: expected only JSON options",
+      )
+    }
+  }
   let raw = Bytes::from_array(in_bytes)
   let use_retained = cmd >= 100
   let cmd = if use_retained { cmd - 100 } else { cmd }
@@ -1917,4 +1926,28 @@ pub fn run_cmd(cmd : Int32, arg0 : Int32, arg1 : Int32, arg2 : Int32) -> Int32 {
       }
     _ => err_json("Unknown bridge command " + cmd.to_string())
   }
+}
+
+///|
+test "retained analysis rejects extra bytes and malformed UTF-8 before session lookup" {
+  for cmd in [117, 118, 119, 120, 121] {
+    for payload in [[0, 0, 0, 2, 123, 125, 1], [0, 0, 0, 1, 255]] {
+      reset_in()
+      for byte in payload {
+        push_in(byte)
+      }
+      assert_eq(run_cmd(cmd, 0, 0, 0), 1)
+      let msg = @utf8.decode(Bytes::from_array(out_bytes)[:])
+      assert_true(
+        msg.contains(
+          if payload.length() == 7 {
+            "frame length"
+          } else {
+            "UTF-8"
+          },
+        ),
+      )
+    }
+  }
+  reset_in()
 }

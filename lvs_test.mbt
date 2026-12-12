@@ -401,3 +401,57 @@ test "LVS keeps fingers with distinct gate, bulk, model, length or terminal pair
     assert_true(report.issues.any(fn(issue) { issue.kind is DeviceCount }))
   }
 }
+
+///|
+fn compare_finger_lengths(second : String) -> @gdsii.LvsReport raise {
+  let split = @gdsii.parse_spice_subckt(
+    ".SUBCKT F D G S B\nM1 D G S B NMOS W=400n L=200n\nM2 S G D B NMOS W=600n L=" +
+    second +
+    "\n.ENDS F",
+  )
+  let single = @gdsii.parse_spice_subckt(
+    ".SUBCKT F D G S B\nM1 D G S B NMOS W=1u L=200n\n.ENDS F",
+  )
+  @gdsii.lvs_compare(single, split)
+}
+
+///|
+test "parallel lengths normalize decimal unit conversions" {
+  assert_eq(compare_finger_lengths("0.2u").status, @gdsii.Clean)
+}
+
+///|
+test "parallel lengths normalize scientific notation" {
+  assert_eq(compare_finger_lengths("2e-7").status, @gdsii.Clean)
+}
+
+///|
+test "parallel lengths preserve physical differences within comparison tolerance" {
+  let result = compare_finger_lengths("201n")
+  assert_eq(result.schematic_devices, 2)
+  assert_eq(result.issues[0].kind, @gdsii.DeviceCount)
+}
+
+///|
+test "folded LVS reports all paths across instances on both sides" {
+  let deck =
+    #|.SUBCKT TOP D G S B
+    #|.SUBCKT F A C E P
+    #|MN A C E P NMOS W=600n L=200n
+    #|.ENDS F
+    #|X1 D G S B F
+    #|X2 S G D B F
+    #|.ENDS TOP
+  let pair = @gdsii.parse_spice_subckt(deck)
+  let single = @gdsii.parse_spice_subckt(
+    ".SUBCKT TOP D G S B\nM D G S B NMOS W=1u L=200n\n.ENDS TOP",
+  )
+  let issue = @gdsii.lvs_compare(single, pair).issues[0]
+  assert_eq(issue.schematic_device, Some("X1/MN"))
+  assert_eq(issue.schematic_members, ["X1/MN", "X2/MN"])
+  assert_eq(issue.layout_members, ["M"])
+  assert_eq(
+    @gdsii.lvs_compare(pair, single).issues[0].layout_members,
+    issue.schematic_members,
+  )
+}

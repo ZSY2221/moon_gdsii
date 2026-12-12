@@ -1,3 +1,4 @@
+import hashlib
 import re
 import subprocess
 import tempfile
@@ -21,6 +22,16 @@ LINKS = (
 DOCS = {"README.md", "README.zh-CN.md"}
 
 
+SOURCES = set("""
+audit.mbt audit_test.mbt boolean.mbt boolean_test.mbt codec_test.mbt conformance_test.mbt
+connectivity.mbt connectivity_test.mbt decode.mbt drc.mbt drc_test.mbt encode.mbt gdsii.mbt
+geometry.mbt geometry_test.mbt hier_drc.mbt hier_drc_wbtest.mbt lvs.mbt lvs_test.mbt
+pex.mbt pex_test.mbt real8.mbt real8_test.mbt record.mbt region.mbt region_test.mbt
+samples.mbt spatial.mbt spatial_wbtest.mbt spice.mbt spice_parse.mbt spice_parse_test.mbt
+spice_sample.mbt spice_test.mbt stream_safety_test.mbt types.mbt
+""".split())
+
+
 def check(condition, message):
     if not condition:
         raise SystemExit(message)
@@ -39,6 +50,27 @@ def field(manifest, key):
     return match[1]
 
 
+def check_core_notice(text):
+    for title, following, digest in (
+        ("MoonBit core LICENSE", "MoonBit core NOTICE",
+         "86460c45017ffacb9aa9e18850fa9fdb036339dc8851125465f4a3f3442fc894"),
+        ("MoonBit core NOTICE", "Go LICENSE",
+         "ea653d03f1a8528128a650333f6cfb83f41165ce80e7d5689e7459d528714d52"),
+    ):
+        header = title + " (verbatim)"
+        parts = text.split(header + "\n" + "=" * len(header) + "\n\n")
+        check(len(parts) == 2, f"Missing or duplicate {title}")
+        body = parts[1].partition("\n" + following + " (verbatim)\n")[0]
+        check(hashlib.sha256(body.encode()).hexdigest() == digest, f"Altered {title}")
+
+
+def check_readme(name, text):
+    check("\ufffd" not in text, f"Unicode replacement character in {name}")
+    if name == "README.zh-CN.md":
+        for anchor in ("流式编解码", "层次化 DRC", "性能基准"):
+            check(anchor in text, f"Missing Chinese anchor in {name}: {anchor}")
+
+
 def main():
     source = read_utf8(ROOT / "moon.mod")
     expected = {key: field(source, key) for key in ("name", "version", "readme", "license", "repository")}
@@ -50,7 +82,8 @@ def main():
                   for name in files), "Package contains a non-root or unsafe member")
         allowed = {"LICENSE", "README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md", "moon.mod", "moon.pkg", "pkg.generated.mbti"}
         check(allowed.issubset(files), "Package is missing release metadata or README")
-        check(all(name in allowed or name.endswith(".mbt") for name in files), "Unexpected package member")
+        difference = set(files) ^ (allowed | SOURCES)
+        check(not difference, f"Unexpected or missing package members: {sorted(difference)}")
         package.extractall(temp)
         unpacked = Path(temp)
         actual = read_utf8(unpacked / "moon.mod")
@@ -68,6 +101,10 @@ def main():
         for name in files:
             text = read_utf8(unpacked / name)
             check(PRIVATE.search(text) is None, f"Local path, contact address or key pattern in {name}")
+            if name in DOCS:
+                check_readme(name, text)
+            if name == "THIRD_PARTY_NOTICES.md":
+                check_core_notice(text)
             if not name.endswith(".md"):
                 continue
             for link_pattern in LINKS:

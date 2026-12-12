@@ -30,6 +30,8 @@ pub struct LvsIssue {
   message : String
   layout_device : String?
   schematic_device : String?
+  layout_members : Array[String]
+  schematic_members : Array[String]
   parameter : String?
   measured : Double?
   expected : Double?
@@ -52,6 +54,8 @@ fn lvs_issue(kind : LvsIssueKind, message : String) -> LvsIssue {
     message,
     layout_device: None,
     schematic_device: None,
+    layout_members: [],
+    schematic_members: [],
     parameter: None,
     measured: None,
     expected: None,
@@ -458,12 +462,37 @@ pub fn LvsOptions::new(merge_parallel_mos~ : Bool = true) -> LvsOptions {
 }
 
 ///|
+// A positive finite channel length, rounded to twelve significant digits.
+// Keep the decade separate so extreme exponents cannot overflow a fixed grid.
+fn lvs_length_key(length : Double) -> (Int32, Int64) {
+  let mut v = length
+  let mut decade = 0
+  while v < 1.0 {
+    v *= 10.0
+    decade -= 1
+  }
+  while v >= 10.0 {
+    v /= 10.0
+    decade += 1
+  }
+  let digits = (v * 1.0e11).round().to_int64()
+  if digits == 1000000000000L {
+    (decade + 1, 100000000000L)
+  } else {
+    (decade, digits)
+  }
+}
+
+///|
 fn lvs_fold_parallel(
   circuit : SpiceSubcircuit,
+  members : Map[String, Array[String]],
 ) -> SpiceSubcircuit raise GdsError {
   let names : Map[String, Bool] = Map([])
-  let groups : Map[((String, String), (String, String, String, UInt64)), Int32] = Map([],
-  )
+  let groups : Map[
+    ((String, String), (String, String, String, (Int32, Int64))),
+    Int32,
+  ] = Map([])
   let devices : Array[SpiceMos] = []
   for mos in circuit.devices {
     let name = mos.name.to_upper()
@@ -494,7 +523,7 @@ fn lvs_fold_parallel(
         mos.gate.to_upper(),
         mos.bulk.to_upper(),
         mos.model.to_upper(),
-        mos.length_m.reinterpret_as_uint64(),
+        lvs_length_key(mos.length_m),
       ),
     )
     match groups.get(key) {
@@ -505,6 +534,10 @@ fn lvs_fold_parallel(
           raise GdsError::InvalidGeometry(
             "Combined parallel MOS width is not finite",
           )
+        }
+        match members.get(first.name) {
+          Some(paths) => paths.push(mos.name)
+          None => members[first.name] = [first.name, mos.name]
         }
         devices[index] = { ..first, width_m: width, }
       }
@@ -545,15 +578,36 @@ pub fn lvs_compare(
     raw_schematic_devices <= 16_384 &&
     layout.ports.length() <= 16_384 &&
     schematic.ports.length() <= 16_384
+  let layout_groups : Map[String, Array[String]] = Map([])
+  let schematic_groups : Map[String, Array[String]] = Map([])
   let (layout, schematic) = if within_budget && options.merge_parallel_mos {
-    (lvs_fold_parallel(layout), lvs_fold_parallel(schematic))
+    (
+      lvs_fold_parallel(layout, layout_groups),
+      lvs_fold_parallel(schematic, schematic_groups),
+    )
   } else {
     (layout, schematic)
   }
   let layout_devices = layout.devices.length()
   let schematic_devices = schematic.devices.length()
   let issues : Array[LvsIssue] = []
+  fn paths(
+    groups : Map[String, Array[String]],
+    device : String?,
+  ) -> Array[String] {
+    match device {
+      None => []
+      Some(name) => groups.get(name).unwrap_or([name])
+    }
+  }
   fn report(status : LvsStatus) -> LvsReport {
+    for i, issue in issues {
+      issues[i] = {
+        ..issue,
+        layout_members: paths(layout_groups, issue.layout_device),
+        schematic_members: paths(schematic_groups, issue.schematic_device),
+      }
+    }
     { status, layout_devices, schematic_devices, issues, }
   }
   fn limited() -> LvsReport {

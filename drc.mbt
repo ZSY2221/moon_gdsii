@@ -596,6 +596,7 @@ fn rect_enclosed_by_polygon(
 ///|
 /// Runs configurable Manhattan DRC rules (`MinWidth`, `MinSpacing`, `Enclosure`)
 /// against union-merged flattened geometry using a packed spatial index.
+/// Set strict_hierarchy to reject dangling references and cycles.
 ///
 /// ```mbt check
 /// test {
@@ -610,11 +611,15 @@ pub fn check_drc_flat(
   lib : GdsLibrary,
   cell_name : String,
   rules~ : Array[DrcRule] = default_cmos_drc_rules(),
+  strict_hierarchy~ : Bool = false,
 ) -> DrcReport raise GdsError {
   let flat = flatten_cell(
     lib,
     cell_name,
-    options=FlattenOptions::new(allow_dangling=true, break_cycles=true),
+    options=FlattenOptions::new(
+      allow_dangling=!strict_hierarchy,
+      break_cycles=!strict_hierarchy,
+    ),
   )
   let layers = drc_rule_layers(rules)
   let scan = scan_drc(flat.polygons, rules, layers)
@@ -654,6 +659,24 @@ priv struct DrcScan {
   approximate : Array[Bool]
   hits : Array[DrcHit]
   work : Int32
+}
+
+///|
+const DRC_MAX_WORK = 8_000_000
+
+///|
+const DRC_MAX_HITS = 250_000
+
+///|
+fn check_drc_budget(work : Int32, hits : Int32) -> Unit raise GdsError {
+  if work > DRC_MAX_WORK {
+    raise GdsError::InvalidGeometry(
+      "DRC exceeds 8000000 geometry candidate checks",
+    )
+  }
+  if hits > DRC_MAX_HITS {
+    raise GdsError::InvalidGeometry("DRC exceeds 250000 violations")
+  }
 }
 
 ///|
@@ -716,17 +739,14 @@ fn scan_drc(
     first : BBox,
     second : BBox,
     violation : DrcViolation,
-  ) -> Unit {
+  ) -> Unit raise GdsError {
+    check_drc_budget(0, hits.length() + 1)
     hits.push({ rule, first, second, violation, })
   }
   let mut work = 0
   fn spend(count : Int32) -> Unit raise GdsError {
     work = work + count
-    if work > 8_000_000 {
-      raise GdsError::InvalidGeometry(
-        "DRC exceeds 8000000 geometry candidate checks",
-      )
-    }
+    check_drc_budget(work, 0)
   }
   let applied = Array::make(rules.length(), false)
   let approximate_rules = Array::make(rules.length(), false)

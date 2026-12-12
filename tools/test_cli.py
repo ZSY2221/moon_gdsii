@@ -323,6 +323,19 @@ def check_pex(cli, directory):
     assert text.startswith('*SPEF "IEEE 1481-1998"\n*DESIGN "INV"\n'), text
     assert "*PORTS\n" in text and text.count("*D_NET ") == summary["net_count"], text
     assert text.count("*CAP\n") == text.count("*RES\n") == text.count("*END\n") == summary["net_count"]
+    original = stream.read_bytes()
+    symbolic = directory / "symbolic.gds"
+    hard = directory / "hard.gds"
+    if not symbolic.exists():
+        symbolic.symlink_to(stream)
+        hard.hardlink_to(stream)
+    (directory / "nested").mkdir(exist_ok=True)
+    for alias in (stream, f"{directory}/./{stream.name}", directory / "nested" / ".." / stream.name,
+                  symbolic, hard):
+        denied = invoke("--json", "--spef", alias, stream)
+        assert denied.returncode == 2 and not json.loads(denied.stdout)["ok"], denied
+        assert stream.read_bytes() == original and Path(alias).samefile(stream)
+    assert invoke("--spef", output, stream).returncode == 0
     plain = invoke(stream)
     assert plain.returncode == 0 and plain.stdout == text, plain
     invalid = invoke("--json", "--cell", "ABSENT", stream)

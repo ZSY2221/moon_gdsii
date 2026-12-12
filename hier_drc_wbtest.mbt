@@ -122,3 +122,64 @@ test "a boundary interaction retains the provenance of a separated interior cont
   assert_eq(report.violations[0].poly_indices, [1])
   assert_eq(report.violations[4].poly_indices, [8, 0])
 }
+
+///|
+test "strict DRC rejects missing and cyclic references below repeated cells" {
+  for target in ["MISSING", "TOP"] {
+    let child = GdsCell::new("CHILD", elements=[
+      Boundary(Boundary::rect(7, 0, 0, 0, 500, 500)),
+      Sref(Sref::new(target, Point::new(0, 0))),
+    ])
+    let root = GdsCell::new("TOP", elements=[
+      Sref(Sref::new("CHILD", Point::new(0, 0))),
+      Sref(Sref::new("CHILD", Point::new(5000, 0))),
+    ])
+    let lib = GdsLibrary::new("LIB", cells=[root, child])
+    assert_eq(check_drc(lib, "TOP").violation_count, 0)
+    let rejected = try {
+      ignore(check_drc(lib, "TOP", strict_hierarchy=true))
+      false
+    } catch {
+      DanglingReference(_, _) => target == "MISSING"
+      CyclicReference(_) => target == "TOP"
+      _ => false
+    }
+    assert_true(rejected)
+  }
+}
+
+///|
+test "DRC candidate and violation limits include their exact boundaries" {
+  check_drc_budget(8_000_000, 250_000)
+  for (work, hits) in [(8_000_001, 0), (0, 250_001)] {
+    let failed = try {
+      check_drc_budget(work, hits)
+      false
+    } catch {
+      InvalidGeometry(_) => true
+      _ => false
+    }
+    assert_true(failed)
+  }
+}
+
+///|
+test "oversized arrays raise a budget error instead of requesting flat fallback" {
+  let root = GdsCell::new("TOP", elements=[
+    Aref(
+      Aref::new(
+        "LEAF",
+        1000,
+        100,
+        Point::new(0, 0),
+        Point::new(10000, 0),
+        Point::new(0, 1000),
+      ),
+    ),
+  ])
+  let lib = GdsLibrary::new("LIB", cells=[root, GdsCell::new("LEAF")])
+  let result = Ok(try_hier_drc(lib, "TOP", default_cmos_drc_rules())) catch {
+    e => Err(e)
+  }
+  assert_true(result is Err(InvalidGeometry(_)))
+}

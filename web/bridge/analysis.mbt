@@ -137,6 +137,8 @@ fn bridge_lvs(
           "schematic_device": issue.schematic_device
           .map(fn(s) { Json(s) })
           .unwrap_or(Json::null()),
+          "layout_members": @json.to_json(issue.layout_members),
+          "schematic_members": @json.to_json(issue.schematic_members),
           "parameter": issue.parameter
           .map(fn(s) { Json(s) })
           .unwrap_or(Json::null()),

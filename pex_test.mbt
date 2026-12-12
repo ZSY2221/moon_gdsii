@@ -80,3 +80,34 @@ test "PEX counts hole perimeter and reports unmodeled and ambiguous terms" {
   }
   assert_true(invalid is Err(InvalidGeometry(_)))
 }
+
+///|
+test "SPEF name map preserves bus labels, collisions, aliases and internal nets" {
+  let cell = @gdsii.GdsCell::new("BUS", elements=[
+    Boundary(@gdsii.Boundary::rect(7, 0, 0, 0, 3000, 1000)),
+    Text(@gdsii.Text::new(7, 0, @gdsii.Point::new(100, 500), "DATA[0]")),
+    Text(@gdsii.Text::new(7, 0, @gdsii.Point::new(200, 500), "DATA_0_")),
+    Boundary(@gdsii.Boundary::rect(7, 0, 0, 3000, 1000, 4000)),
+  ])
+  let report = @gdsii.extract_pex(
+    @gdsii.GdsLibrary::new("P", cells=[cell]),
+    "BUS",
+  )
+  let names = report.spef_names
+  assert_eq(names.length(), 3)
+  assert_eq(names[0].port, Some("DATA[0]"))
+  assert_eq(names[0].identifier, "DATA_0_")
+  assert_eq(names[1].port, Some("DATA_0_"))
+  assert_eq(names[1].identifier, "DATA_0__2")
+  assert_eq(names[0].net_id, names[1].net_id)
+  assert_eq(names[2].port, None)
+  assert_eq(names[2].net_name, report.nets[1].name)
+  let text = report.to_spef()
+  for entry in names {
+    assert_true(text.contains(entry.spef_id + " " + entry.identifier + "\n"))
+  }
+  assert_true(text.contains("*D_NET *1 "))
+  assert_true(text.contains("2 *1 *2 0\n"))
+  assert_true(text.contains("*D_NET *3 "))
+  assert_true(text.contains("1 *3:1 *3:2 "))
+}

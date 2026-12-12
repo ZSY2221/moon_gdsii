@@ -94,12 +94,25 @@ pub struct PexNet {
 }
 
 ///|
+/// One *NAME_MAP entry. A net's first port also identifies its *D_NET.
+/// Nets without ports have one entry with a null port.
+#derive(Debug, Eq, ToJson)
+pub struct SpefName {
+  net_id : Int32
+  net_name : String
+  port : String?
+  spef_id : String
+  identifier : String
+}
+
+///|
 /// Extracted nets sorted by decreasing lumped Elmore time constant (R × C).
 #derive(Debug, Eq, ToJson)
 pub struct PexReport {
   cell_name : String
   net_count : Int32
   nets : Array[PexNet]
+  spef_names : Array[SpefName]
   unmodeled_layers : Array[(Int32, Int32)]
   ambiguous_ports : Array[String]
   incomplete_diffusion : Bool
@@ -335,6 +348,7 @@ pub fn extract_pex(
   {
     cell_name,
     net_count: nets.length(),
+    spef_names: spef_names(nets),
     nets,
     unmodeled_layers,
     ambiguous_ports,
@@ -368,6 +382,41 @@ fn spef_identifier(name : String) -> String {
 }
 
 ///|
+fn spef_names(nets : Array[PexNet]) -> Array[SpefName] {
+  let names : Array[SpefName] = []
+  let used : Map[String, Bool] = Map([])
+  fn register(net : PexNet, port : String?) -> Unit {
+    let base = spef_identifier(port.unwrap_or(net.name))
+    let mut name = base
+    let mut suffix = names.length() + 1
+    while used.contains(name) {
+      name = base + "_" + suffix.to_string()
+      suffix += 1
+    }
+    used[name] = true
+    names.push({
+      net_id: net.id,
+      net_name: net.name,
+      port,
+      spef_id: "*" + (names.length() + 1).to_string(),
+      identifier: name,
+    })
+  }
+  // Ports have priority over generated internal net names.
+  for net in nets {
+    for port in net.ports {
+      register(net, Some(port))
+    }
+  }
+  for net in nets {
+    if net.ports.is_empty() {
+      register(net, None)
+    }
+  }
+  names
+}
+
+///|
 /// Exports IEEE 1481-1998 lumped SPEF, using ps, fF and ohms. A grounded
 /// capacitor at the far node and a series resistor reproduce each R×C
 /// estimate. Top-level aliases are connected to the first port.
@@ -377,28 +426,13 @@ pub fn PexReport::to_spef(self : PexReport) -> String raise GdsError {
       "SPEF export requires at least one extracted net",
     )
   }
-  let names : Array[String] = []
-  let used : Map[String, Bool] = Map([])
-  fn register(raw : String) -> String {
-    let base = spef_identifier(raw)
-    let mut name = base
-    let mut suffix = names.length() + 1
-    while used.contains(name) {
-      name = base + "_" + suffix.to_string()
-      suffix += 1
+  let ids : Map[Int32, Array[String]] = Map([])
+  for entry in self.spef_names {
+    match ids.get(entry.net_id) {
+      Some(group) => group.push(entry.spef_id)
+      None => ids[entry.net_id] = [entry.spef_id]
     }
-    used[name] = true
-    names.push(name)
-    "*" + names.length().to_string()
   }
-  // Assign port IDs first, preserving literal identifiers when possible.
-  let port_ids = self.nets.map(fn(net) { net.ports.map(register) })
-  let net_ids = self.nets.mapi(fn(i, net) {
-    match port_ids[i].get(0) {
-      Some(id) => id
-      None => register(net.name)
-    }
-  })
   let design = spef_identifier(self.cell_name)
   let out = StringBuilder()
   out.write_string(
@@ -408,20 +442,23 @@ pub fn PexReport::to_spef(self : PexReport) -> String raise GdsError {
     "*DESIGN_FLOW \"PIN_CAP NONE\"\n*DIVIDER /\n*DELIMITER :\n*BUS_DELIMITER [ ]\n" +
     "*T_UNIT 1 PS\n*C_UNIT 1 FF\n*R_UNIT 1 OHM\n*L_UNIT 1 HENRY\n\n*NAME_MAP\n",
   )
-  for i, name in names {
-    out.write_string("*" + (i + 1).to_string() + " " + name + "\n")
+  for entry in self.spef_names {
+    out.write_string(entry.spef_id + " " + entry.identifier + "\n")
   }
-  if port_ids.any(fn(ids) { !ids.is_empty() }) {
+  if self.nets.any(fn(net) { !net.ports.is_empty() }) {
     out.write_string("\n*PORTS\n")
-    for ids in port_ids {
-      for port in ids {
+    for net in self.nets {
+      if net.ports.is_empty() {
+        continue
+      }
+      for port in ids[net.id] {
         out.write_string(port + " B\n")
       }
     }
   }
-  for i, net in self.nets {
-    let id = net_ids[i]
-    let ports = port_ids[i]
+  for net in self.nets {
+    let id = ids[net.id][0]
+    let ports = if net.ports.is_empty() { [] } else { ids[net.id] }
     let near = ports.get(0).unwrap_or(id + ":1")
     let far = id + ":2"
     let cap = net.ground_cap_ff.to_string()

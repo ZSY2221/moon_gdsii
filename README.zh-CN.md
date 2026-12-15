@@ -1,8 +1,8 @@
-# `moon_gdsii` (`ZSY2221/gdsii`) 0.4.0
+# `moon_gdsii` (`ZSY2221/gdsii`) 0.4.1
 
 纯 MoonBit GDSII 流式编解码与 IC 版图验证库，提供层次化 DRC、MOS LVS、SPICE 子电路导出和互连 PEX/SPEF，支持 Native、Wasm-GC 和 JS。
 
-[English README](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/README.md) · [性能基准](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BENCHMARK.md) · [gdstk 对拍](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md) · [生态查重](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/DEDUP_AUDIT.md) · [Bridge 协议](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BRIDGE.md) · [在线查看器](https://zsy2221.github.io/moon_gdsii/)
+[English README](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/README.md) · [性能基准](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/BENCHMARK.md) · [gdstk 对拍](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/ORACLE_REPORT.md) · [生态查重](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/DEDUP_AUDIT.md) · [Bridge 协议](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/BRIDGE.md) · [在线查看器](https://zsy2221.github.io/moon_gdsii/)
 
 ## 最小可运行示例
 
@@ -50,12 +50,12 @@ fn main {
 
 ## 快速上手
 
-在 0.4.0 发布到 Mooncakes 后，可在独立项目中按以下命令安装。验证当前候选版可直接运行本仓库的 CLI 和测试。
+在 0.4.1 发布到 Mooncakes 后，可在独立项目中按以下命令安装。验证当前候选版可直接运行本仓库的 CLI 和测试。
 
 ```sh
 moon new --user example gds-hello
 cd gds-hello
-moon add ZSY2221/gdsii@0.4.0
+moon add ZSY2221/gdsii@0.4.1
 ```
 
 将 `cmd/main/moon.pkg` 替换为以下内容。
@@ -204,18 +204,18 @@ moon -C examples/gds_cli run --deny-warn --target wasm-gc . -- pex --json --spef
 | **社区寄生 / 时序检查包（如 `alicedhaha/moonrcinspect`、`yesuifengliu/sta`、`SongYZZZ/moon-liberty`）** | `.spef`（及邻接 `.lib`/STA 流程） | `*D_NET` 可向寄生检查工具传递集总 R 与对地 C；与 `.lib` 表征及门级静态时序分析互补。 | GDSII 标签不含驱动方向信息，导出端口均为双向 `B`，而 `moonrcinspect` 的 Elmore 分析要求单一驱动源与连通 RC 树（且其已审阅版本在当前 `moonc v1.0.0-rc2` 下存在旧语法/依赖构建报错）；本库不解析 Verilog、SDC 或 `.lib`。 |
 | **社区布线 / PCB 包（如 `zhuguiyuan/eda-router`、`001-Elsa/gerberguard`）** | `.gds` 流片输出 / 邻接板级领域 | 布线结果可通过 `GdsLibrary` / `Path` / `Boundary` API 序列化为 `.gds`；`gerberguard` 负责板级 RS-274X Gerber 检查。 | 不内置布线结果自动转 GDS 适配器，也不支持 Gerber 读写；芯片掩模 GDSII 与印制板 Gerber 分属不同制造工艺域。 |
 
-详细对拍数据与互操作记录见 [生态查重审计](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/DEDUP_AUDIT.md) 与 [对拍及 SPEF 报告](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md)。
+详细对拍数据与互操作记录见 [生态查重审计](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/DEDUP_AUDIT.md) 与 [对拍及 SPEF 报告](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/ORACLE_REPORT.md)。
 
 ## 0.4.0 实测
 
 层次化 DRC 按方向缓存引用单元的局部检查结果，并将违规映射到顶层坐标。最大规则距离内的跨实例几何做合并检查，覆盖多边形传递合并所需的邻接轮廓。非正交变换、缩放、分数坐标和密集交互可触发平铺回退。也可直接用 `check_drc_flat` 对照。
 
-同机三端配对测试覆盖 16,992 与 57,112 多边形的干净阵列，以及含宽度、间距、包围和跨实例缺陷的 57,115 多边形阵列。按顺序比较完整报告，实测值、包围盒和原始多边形索引均一致。加速倍数和适用条件见性能基准。 [性能基准](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BENCHMARK.md)
+同机三端配对测试覆盖 16,992 与 57,112 多边形的干净阵列，以及含宽度、间距、包围和跨实例缺陷的 57,115 多边形阵列。按顺序比较完整报告，实测值、包围盒和原始多边形索引均一致。加速倍数和适用条件见性能基准。 [性能基准](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/BENCHMARK.md)
 
 ### 布尔、Sizing、PDK 与 SPICE 回归
 
 - 原有 504 项布尔与正负 Sizing 操作在 `1e-6 DBU` 网格上与 `gdstk` 1.0.2 对拍，最大绝对面积差从 `8.40342e-05` 降至 `3.09784e-05 DBU²`，最大几何对称差面积从 `1.18067e-04` 降至 `3.52127e-05 DBU²`。每种 Web 引擎通过 1,231 项几何操作和总计 1,284 项对拍检查。新增用例覆盖更细网格、极端轮廓、链式操作和靠近 INT4 边界的平移。 在 0.3.0 中，45° 长条扩展用例在 `1e-6 DBU` 网格上的对称差降为零。工艺特征夹具的圆帽残差与两端采用 16、22 个弦段逼近半圆的面积差一致。
-- 两份真实 SKY130 标准单元与一份工艺特征夹具通过双向往返。特征夹具覆盖嵌套 AREF/SREF、镜像与任意角度旋转、PATH 端帽 0/1/2/4、元素属性和接近 INT4 边界的坐标。 [对拍报告](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md) · [SKY130 样本来源](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/tools/oracle/fixtures/sky130/SOURCE.md)
+- 两份真实 SKY130 标准单元与一份工艺特征夹具通过双向往返。特征夹具覆盖嵌套 AREF/SREF、镜像与任意角度旋转、PATH 端帽 0/1/2/4、元素属性和接近 INT4 边界的坐标。 [对拍报告](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/ORACLE_REPORT.md) · [SKY130 样本来源](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/tools/oracle/fixtures/sky130/SOURCE.md)
 - CLI 的三端测试共核验 112 个 MOS。覆盖 INV（2）、NAND2（4）、五级环振（10）和已布线的 4×4 六管 SRAM（96），逐项验证器件极性、W/L、网络拓扑和电源连接。
 - 三端回归通过五级 `X1..X5` 环振、16 个层次化位单元的 SRAM 和物理多指反相器夹具，并逐类核对拓扑、器件模型及 W/L 注入缺陷。Web 双引擎验证 SPICE、LVS、布尔与 Sizing、方向延伸、孤立网络及 PEX/SPEF。
 
@@ -274,4 +274,4 @@ python -m http.server 4173 --directory _build/web-preview
 
 ## 许可证
 
-核心库采用 Apache-2.0。随仓分发的 JS 与 Wasm-GC 引擎包含适用 Apache-2.0 的 MoonBit core 和适用 BSD-3-Clause 的 Go `strconv` Eisel-Lemire 浮点解析与数值表。JS 文件头附有完整 Go BSD-3-Clause 声明与 SKY130 Apache-2.0 归属声明，Web 部署同时分发纯文本许可副本。引擎附带的 SKY130 HD NAND2 样本适用 Apache-2.0，出处与摘要列在第三方许可声明中。 [项目许可证](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/LICENSE) · [第三方许可声明](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/THIRD_PARTY_NOTICES.md) · [引擎随附声明](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/web/engine/THIRD_PARTY_NOTICES.txt)
+核心库采用 Apache-2.0。随仓分发的 JS 与 Wasm-GC 引擎包含适用 Apache-2.0 的 MoonBit core 和适用 BSD-3-Clause 的 Go `strconv` Eisel-Lemire 浮点解析与数值表。JS 文件头附有完整 Go BSD-3-Clause 声明与 SKY130 Apache-2.0 归属声明，Web 部署同时分发纯文本许可副本。引擎附带的 SKY130 HD NAND2 样本适用 Apache-2.0，出处与摘要列在第三方许可声明中。 [项目许可证](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/LICENSE) · [第三方许可声明](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/THIRD_PARTY_NOTICES.md) · [引擎随附声明](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/web/engine/THIRD_PARTY_NOTICES.txt)

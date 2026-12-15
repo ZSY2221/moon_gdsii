@@ -1,8 +1,8 @@
-# `moon_gdsii` (`ZSY2221/gdsii`) 0.4.0
+# `moon_gdsii` (`ZSY2221/gdsii`) 0.4.1
 
 Pure MoonBit GDSII streaming codec and layout library for hierarchical flattening, polygon Boolean and sizing, connectivity and MOS extraction, hierarchical DRC and MOS LVS, SPICE subcircuit export, and interconnect PEX with SPEF. The core uses the MoonBit standard library and builds from the same source for Native, Wasm-GC, and JS.
 
-[简体中文](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/README.zh-CN.md) · [Benchmarks](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BENCHMARK.md) · [gdstk Cross-Validation](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md) · [Ecosystem Audit](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/DEDUP_AUDIT.md) · [Bridge Protocol](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BRIDGE.md) · [Live Viewer](https://zsy2221.github.io/moon_gdsii/)
+[简体中文](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/README.zh-CN.md) · [Benchmarks](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/BENCHMARK.md) · [gdstk Cross-Validation](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/ORACLE_REPORT.md) · [Ecosystem Audit](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/DEDUP_AUDIT.md) · [Bridge Protocol](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/BRIDGE.md) · [Live Viewer](https://zsy2221.github.io/moon_gdsii/)
 
 ## Minimal Example
 
@@ -50,12 +50,12 @@ Expected output: `merged=1 drc=0 bytes=234`.
 
 ## Quick Start
 
-Install 0.4.0 in a separate project once the release is available on Mooncakes. To verify the release candidate, run the CLI and tests from this repository.
+Install 0.4.1 in a separate project once the release is available on Mooncakes. To verify the release candidate, run the CLI and tests from this repository.
 
 ```sh
 moon new --user example gds-hello
 cd gds-hello
-moon add ZSY2221/gdsii@0.4.0
+moon add ZSY2221/gdsii@0.4.1
 ```
 
 Replace `cmd/main/moon.pkg` with the following.
@@ -204,18 +204,18 @@ Without `--json` or `--spef`, the command prints SPEF to standard output. `extra
 | **Community RC / Timing Packages (e.g. `alicedhaha/moonrcinspect`, `yesuifengliu/sta`, `SongYZZZ/moon-liberty`)** | `.spef` (and adjacent `.lib`/STA flow) | `*D_NET` carries lumped R and ground C for parasitic inspection; complementary to Liberty `.lib` and gate-level STA stages. | GDSII labels carry no driver direction so exported ports are bidirectional (`B`), whereas `moonrcinspect`'s Elmore path expects a single driver and connected RC tree (and its audited revision failed to build on `moonc v1.0.0-rc2`); `ZSY2221/gdsii` does not parse Verilog, SDC, or `.lib`. |
 | **Community Routing / PCB Packages (e.g. `zhuguiyuan/eda-router`, `001-Elsa/gerberguard`)** | `.gds` stream-out / adjacent fabrication domain | Routing topologies can be serialized to `.gds` via `GdsLibrary`/`Path`/`Boundary` APIs; `gerberguard` serves board-level RS-274X Gerber preflight. | No built-in router-to-GDS adapter or Gerber import/export; silicon IC mask GDSII and PCB Gerber target distinct fabrication domains. |
 
-See the [Ecosystem Audit](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/DEDUP_AUDIT.md) and [gdstk Cross-Validation & SPEF Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md) for recorded test logs and boundary details.
+See the [Ecosystem Audit](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/DEDUP_AUDIT.md) and [gdstk Cross-Validation & SPEF Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/ORACLE_REPORT.md) for recorded test logs and boundary details.
 
 ## 0.4.0 Measurements
 
 Hierarchical DRC caches a referenced body in local coordinates by orientation and reflects or rotates coordinates with the instance placement. Boundary components within the largest rule distance are checked together, including transitive neighbors needed for polygon unions. Non-Manhattan placements, magnification, fractional coordinates, and dense interaction can trigger flat DRC. `check_drc_flat` is available for reference comparisons.
 
-The paired three-backend runs cover 16,992 and 57,112 clean array polygons plus 57,115 polygons with width, spacing, enclosure, and cross-instance faults. Full ordered DRC reports match, including measured values, bounds, and source indices. The benchmark documents same-host results and the eligible array geometry. [Benchmark Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BENCHMARK.md)
+The paired three-backend runs cover 16,992 and 57,112 clean array polygons plus 57,115 polygons with width, spacing, enclosure, and cross-instance faults. Full ordered DRC reports match, including measured values, bounds, and source indices. The benchmark documents same-host results and the eligible array geometry. [Benchmark Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/BENCHMARK.md)
 
 ### Boolean, Sizing, PDK, and SPICE Regression
 
 - On the original 504 Boolean and signed sizing operations at a grid of `1e-6 DBU`, the maximum absolute area error against `gdstk` 1.0.2 fell from `8.40342e-05` to `3.09784e-05 DBU²`. The maximum symmetric-difference area fell from `1.18067e-04` to `3.52127e-05 DBU²`. Each Web engine passed 1,231 geometry operations and 1,284 oracle checks overall. Added geometry coverage includes finer grids, stress contours, chained operations, and translations near the INT4 limits. In 0.3.0 the 45° long-trace growth fixture has zero symmetric difference at `1e-6 DBU`. The round-cap residual in the process-feature fixture agrees with the chord areas for 16 versus 22 chords per semicircle.
-- Two genuine SKY130 cells and one process-feature fixture passed bidirectional round trips. The process fixture exercises nested AREF/SREF, mirrors, free-angle rotation, PATH caps 0/1/2/4, element properties, and coordinates near the INT4 limits. [Oracle Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md) · [SKY130 Provenance](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/tools/oracle/fixtures/sky130/SOURCE.md)
+- Two genuine SKY130 cells and one process-feature fixture passed bidirectional round trips. The process fixture exercises nested AREF/SREF, mirrors, free-angle rotation, PATH caps 0/1/2/4, element properties, and coordinates near the INT4 limits. [Oracle Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/docs/ORACLE_REPORT.md) · [SKY130 Provenance](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/tools/oracle/fixtures/sky130/SOURCE.md)
 - CLI regression on all three backends verifies topology, polarity, W/L, and supply connectivity for 112 MOS devices in INV (2), NAND2 (4), a five-stage ring oscillator (10), and a routed 4×4 six-transistor SRAM (96).
 - Flat and hierarchical fixtures pass on each backend. Tests cover a five-stage `X1`–`X5` ring, a 16-instance SRAM, a routed multi-finger inverter, and injected topology, model and dimension faults. Both Web engines check SPICE, LVS, derived layers, directional enclosure, isolation, and PEX/SPEF. The SKY130 HD NAND2 preset is checked against the original GDSII bytes.
 
@@ -274,4 +274,4 @@ Release engines are built on Linux. Run `node tools/build_web.mjs --refresh` on 
 
 ## License
 
-The core library is licensed under Apache-2.0. The distributed JS and Wasm-GC engines include Apache-2.0 MoonBit core and the BSD-3-Clause Go `strconv` Eisel-Lemire floating-point parser and tables. The JS header carries the complete Go BSD-3-Clause notice and the SKY130 Apache-2.0 attribution. The deployed engines also ship with a plain-text copy of the third-party notices. Those notices also identify the Apache-2.0 SKY130 HD NAND2 layout embedded in the engines. [Project License](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/LICENSE) · [Third-Party Notices](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/THIRD_PARTY_NOTICES.md) · [Engine Notice Copy](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/web/engine/THIRD_PARTY_NOTICES.txt)
+The core library is licensed under Apache-2.0. The distributed JS and Wasm-GC engines include Apache-2.0 MoonBit core and the BSD-3-Clause Go `strconv` Eisel-Lemire floating-point parser and tables. The JS header carries the complete Go BSD-3-Clause notice and the SKY130 Apache-2.0 attribution. The deployed engines also ship with a plain-text copy of the third-party notices. Those notices also identify the Apache-2.0 SKY130 HD NAND2 layout embedded in the engines. [Project License](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/LICENSE) · [Third-Party Notices](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/THIRD_PARTY_NOTICES.md) · [Engine Notice Copy](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.1/web/engine/THIRD_PARTY_NOTICES.txt)

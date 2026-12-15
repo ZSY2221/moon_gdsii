@@ -33,6 +33,29 @@ X5 N4 OSC_OUT VDD GND INV
 .ENDS ${RING_LVS_CELL}
 `;
 
+export const RING_LVS_FAULT_WIDTH = `* Width mismatch with cross-unit parallel fingers (900n + 0.9u = 1.8u vs 1u)
+.SUBCKT INV_FIRST IN OUT VDD GND
+M1A OUT IN GND GND NMOS W=900n L=200n
+M1B GND IN OUT GND NMOS W=900n L=0.2u
+M2 OUT IN VDD VDD PMOS W=1.2u L=0.2u
+.ENDS INV_FIRST
+.SUBCKT INV IN OUT VDD GND
+M1 OUT IN GND GND NMOS W=1u L=0.2u
+M2 OUT IN VDD VDD PMOS W=1.2u L=0.2u
+.ENDS INV
+.SUBCKT ${RING_LVS_CELL} VDD GND OSC_OUT
+X1 OSC_OUT N1 VDD GND INV_FIRST
+X2 N1 N2 VDD GND INV
+X3 N2 N3 VDD GND INV
+X4 N3 N4 VDD GND INV
+X5 N4 OSC_OUT VDD GND INV
+.ENDS ${RING_LVS_CELL}
+`;
+
+export const RING_LVS_FAULT_OPEN = RING_LVS_SCHEMATIC
+  .replace("X1 OSC_OUT N1", "X1 OSC_OUT N2")
+  .replace("X2 N1 N2", "X2 N2 N2");
+
 // SKY130 GDS layer and purpose pairs. Markers and pin boxes use outlines.
 const SKY130_LAYERS = {
   "236:0": { name: "Cell boundary", dark: "#94A3B8", light: "#64748B", z: 0.05, outline: true },
@@ -258,6 +281,11 @@ const state = {
   lastWorld: { x: 0, y: 0 },
   patternCache: new Map(),
   lastTimingMs: 0,
+  lastOpLabel: "",
+  fitScale2d: 1,
+  fitScale3d: 1,
+  pexSort: { key: "delay_ps", dir: "desc" },
+  selectedPexNetId: -1,
 };
 
 const els = typeof document === "undefined" ? null : {
@@ -271,6 +299,7 @@ const els = typeof document === "undefined" ? null : {
   dockLeft: document.getElementById("dock-left"),
   dockRight: document.getElementById("dock-right"),
   layerList: document.getElementById("layer-list"),
+  layerVisPill: document.getElementById("layer-vis-pill"),
   mosLayerToggle: document.getElementById("mos-layer-toggle"),
   cbMosOverlay: document.getElementById("cb-mos-overlay"),
   mosOverlayCnt: document.getElementById("mos-overlay-cnt"),
@@ -310,6 +339,8 @@ const els = typeof document === "undefined" ? null : {
   lvsCompareGolden: document.getElementById("lvs-compare-golden"),
   lvsUseExtracted: document.getElementById("lvs-use-extracted"),
   lvsRingExample: document.getElementById("lvs-ring-example"),
+  lvsFaultWidth: document.getElementById("lvs-fault-width"),
+  lvsFaultOpen: document.getElementById("lvs-fault-open"),
   lvsSchematic: document.getElementById("lvs-schematic"),
   lvsOptions: document.getElementById("lvs-options"),
   lvsSchematicCell: document.getElementById("lvs-schematic-cell"),
@@ -319,10 +350,15 @@ const els = typeof document === "undefined" ? null : {
   lvsStatus: document.getElementById("lvs-status"),
   lvsIssues: document.getElementById("lvs-issues"),
   pexExtract: document.getElementById("pex-extract"),
+  pexSortPill: document.getElementById("pex-sort-pill"),
   pexStatus: document.getElementById("pex-status"),
   pexWarnings: document.getElementById("pex-warnings"),
   pexResults: document.getElementById("pex-results"),
   pexRows: document.getElementById("pex-rows"),
+  pexNetDetail: document.getElementById("pex-net-detail"),
+  pexNameMapBox: document.getElementById("pex-name-map-box"),
+  pexNameMapCount: document.getElementById("pex-name-map-count"),
+  pexNameMapRows: document.getElementById("pex-name-map-rows"),
   spefDeck: document.getElementById("spef-deck"),
   spefCopy: document.getElementById("spef-copy"),
   spefDownload: document.getElementById("spef-download"),
@@ -362,8 +398,10 @@ const els = typeof document === "undefined" ? null : {
   icNetName: document.getElementById("ic-net-name"),
   scaleBar: document.getElementById("scale-bar"),
   scaleLabel: document.getElementById("scale-label"),
+  hudZoom: document.getElementById("hud-zoom"),
   cursorCoords: document.getElementById("cursor-coords"),
   viewportMeta: document.getElementById("viewport-meta"),
+  hudEngine: document.getElementById("hud-engine"),
   operationStatus: document.getElementById("operation-status"),
   busyStatus: document.getElementById("busy-status"),
   perfTiming: document.getElementById("perf-timing"),
@@ -511,6 +549,8 @@ function fitToView(animate = false) {
   state.cam3d.scale = Math.min(w, h) * 0.62 / isoSpan;
   state.cam3d.panX = 0;
   state.cam3d.panY = 0;
+  state.fitScale2d = target.scale;
+  state.fitScale3d = state.cam3d.scale;
   if (animate) {
     state.anim = { type: "fly", t0: performance.now(), dur: 260, cam0: { ...state.cam }, cam1: target };
   } else {
@@ -543,6 +583,7 @@ function clearDrcHighlight() {
   state.highlightBBox = null;
   state.drcFocus = null;
   state.selectedIssueKey = null;
+  els.drcFloatBar.classList.remove("isolated");
   els.drcFloatBar.classList.add("hidden");
   renderAuditAndDrc();
   scheduleRender();
@@ -569,10 +610,12 @@ function flyToBBox(bb, label, drcDetails = null) {
     state.drcFocus = drcDetails;
     els.drcFloatTag.textContent = drcDetails.ruleName;
     els.drcFloatMsg.textContent = `${drcDetails.loc} · ${drcDetails.msg}`;
+    els.drcFloatBar.classList.toggle("isolated", drcDetails.kind === "isolated");
     els.drcFloatBar.classList.remove("hidden");
     state.highlightBBox = { bbox: bb, label, untilMs: Infinity, persistent: true };
   } else {
     state.drcFocus = null;
+    els.drcFloatBar.classList.remove("isolated");
     els.drcFloatBar.classList.add("hidden");
     state.highlightBBox = { bbox: bb, label, untilMs: performance.now() + 2600, persistent: false };
   }
@@ -1390,6 +1433,11 @@ function updateScaleBar() {
   const barPx = Math.max(24, Math.min(130, (nice / uu) * activeScale));
   els.scaleBar.style.width = `${Math.round(barPx)}px`;
   els.scaleLabel.textContent = nice < 0.05 ? `${Math.round(nice * 1000)} nm` : `${nice} µm`;
+  if (els.hudZoom) {
+    const baseScale = state.viewMode === "25d" ? state.fitScale3d : state.fitScale2d;
+    const zoom = activeScale / Math.max(1e-9, baseScale);
+    els.hudZoom.textContent = `${zoom >= 10 ? zoom.toFixed(1) : zoom.toFixed(2)}×`;
+  }
 }
 
 function renderFrame() {
@@ -1415,14 +1463,35 @@ function renderFrame() {
 }
 
 // UI Population
+function toggleSoloLayer(targetKey) {
+  if (!state.density?.layers.length) return;
+  const allKeys = state.density.layers.map((l) => layerKey(l.layer, l.datatype));
+  const alreadySolo = allKeys.every((k) => (k === targetKey ? !state.hiddenLayers.has(k) : state.hiddenLayers.has(k)));
+  state.hiddenLayers.clear();
+  if (!alreadySolo) {
+    for (const k of allKeys) {
+      if (k !== targetKey) state.hiddenLayers.add(k);
+    }
+  }
+  state.activeLayerKey = targetKey;
+  renderLayers();
+  scheduleRender();
+}
+
 function renderLayers() {
   els.layerList.innerHTML = "";
+  const layers = state.density?.layers ?? [];
+  const visibleCount = layers.filter((l) => !state.hiddenLayers.has(layerKey(l.layer, l.datatype))).length;
+  if (els.layerVisPill) {
+    els.layerVisPill.textContent = `${visibleCount}/${layers.length}`;
+  }
   if (!state.density) return;
-  for (const l of state.density.layers) {
+  for (const l of layers) {
     const key = layerKey(l.layer, l.datatype);
     const meta = getLayerMeta(l.layer, l.datatype);
     const row = document.createElement("div");
     row.className = "layer-row";
+    row.title = "单击选中 · 双击独显/恢复全部";
     if (state.hiddenLayers.has(key)) row.classList.add("dimmed");
     if (state.activeLayerKey === key) row.classList.add("selected");
 
@@ -1465,6 +1534,7 @@ function renderLayers() {
       state.activeLayerKey = state.activeLayerKey === key ? null : key;
       renderLayers();
     });
+    row.addEventListener("dblclick", () => toggleSoloLayer(key));
     els.layerList.appendChild(row);
   }
 }
@@ -1889,6 +1959,7 @@ function renderAuditAndDrc() {
           const ci = state.lib.cells.findIndex((c) => c.name === item.cellName);
           if (ci >= 0) selectCell(ci);
         }
+        els.dockRight.classList.remove("open");
       });
     }
     els.issuesList.appendChild(card);
@@ -1924,9 +1995,14 @@ function renderConnectivityReview() {
     );
     button.disabled = !net.bbox;
     button.addEventListener("click", () => {
-      clearDrcHighlight();
       setViewMode("2d");
-      flyToBBox(net.bbox, net.name);
+      flyToBBox(net.bbox, net.name, {
+        bbox: net.bbox,
+        ruleName: "ISOLATED",
+        loc: layer,
+        msg: `${net.name} · ${net.poly_indices.length} 图形`,
+        kind: "isolated",
+      });
       els.dockRight.classList.remove("open");
     });
     els.isolatedNets.appendChild(button);
@@ -1949,9 +2025,11 @@ export function applyDirectionalDrc(base, review) {
 }
 
 function analyzeDirectionalDrc() {
+  const t0 = performance.now();
   const cell = state.lib.cells[state.selectedCellIdx];
   state.extensionReview = state.engine.analyze(120, cell.name, { axis: state.drcAxis });
   state.drc = applyDirectionalDrc(state.baseDrc, state.extensionReview);
+  updateTiming(t0, "定向 DRC");
 }
 
 function hasDemoCmosLayers() {
@@ -1974,7 +2052,10 @@ function renderSpicePanel() {
   els.openLvsSram.classList.toggle("hidden", !legacySram);
   els.spiceCopy.disabled = els.spiceDownload.disabled = els.lvsUseExtracted.disabled = !extracted;
   els.lvsControls.disabled = !supported || legacySram;
-  els.lvsRingExample.disabled = cell?.name !== RING_LVS_CELL;
+  const quickReady = Boolean(state.engine);
+  els.lvsRingExample.disabled = !quickReady;
+  if (els.lvsFaultWidth) els.lvsFaultWidth.disabled = !quickReady;
+  if (els.lvsFaultOpen) els.lvsFaultOpen.disabled = !quickReady;
   els.spiceDeck.classList.toggle("hidden", !extracted);
   els.spiceDevices.classList.toggle("hidden", !extracted);
   els.spiceDeck.textContent = extracted?.spice ?? "";
@@ -2070,12 +2151,31 @@ function runLvs(reference) {
     els.lvsSchematic.focus();
     return;
   }
+  const t0 = performance.now();
   const cell = state.lib.cells[state.selectedCellIdx];
-  renderLvsResult(state.engine.compareLvs(cell.name, reference, {
+  const report = state.engine.compareLvs(cell.name, reference, {
     schematicCell: els.lvsSchematicCell.value,
     relativeTolerance: els.lvsTolerance.valueAsNumber,
     absoluteToleranceM: els.lvsAbsoluteTolerance.valueAsNumber,
-  }));
+  });
+  updateTiming(t0, "LVS 比对");
+  renderLvsResult(report);
+}
+
+export function formatLvsIssueMembers(issue) {
+  const groups = [];
+  for (const [key, repKey, label] of [
+    ["layout_members", "layout_device", "版图归并成员"],
+    ["schematic_members", "schematic_device", "参考归并成员"],
+  ]) {
+    const list = Array.isArray(issue?.[key]) ? issue[key].filter(Boolean) : [];
+    if (!list.length) continue;
+    const rep = issue?.[repKey];
+    if (list.length > 1 || (rep && list[0] !== rep)) {
+      groups.push({ key, label, members: list });
+    }
+  }
+  return groups;
 }
 
 function renderLvsResult(report) {
@@ -2100,6 +2200,20 @@ function renderLvsResult(report) {
       textElement("div", "issue-msg", issue.message),
     );
     if (devices) card.appendChild(textElement("div", "lvs-device-path mono", devices));
+    const memberGroups = formatLvsIssueMembers(issue);
+    if (memberGroups.length) {
+      const details = document.createElement("details");
+      details.className = "lvs-members-details";
+      details.open = true;
+      const summary = document.createElement("summary");
+      summary.textContent = memberGroups.map((g) => `${g.label} (${g.members.length})`).join(" · ");
+      const listBox = textElement("div", "lvs-members-list mono", "");
+      for (const g of memberGroups) {
+        listBox.appendChild(textElement("div", "", `${g.label}: ${g.members.join(", ")}`));
+      }
+      details.append(summary, listBox);
+      card.appendChild(details);
+    }
     if (issue.measured != null || issue.expected != null) {
       const unit = issue.parameter === "W" || issue.parameter === "L" ? " m" : "";
       const display = (value) => value == null ? "—" : `${compactNumber(value)}${unit}`;
@@ -2148,6 +2262,45 @@ export function pexTraceIds(report, netlist) {
   return traces;
 }
 
+export function sortPexNets(nets, key = "delay_ps", dir = "desc") {
+  const sign = dir === "asc" ? 1 : -1;
+  return [...(nets ?? [])].sort((a, b) => {
+    let cmp = 0;
+    if (key === "name") {
+      cmp = String(a.name).localeCompare(String(b.name));
+    } else if (key === "res") {
+      cmp = (a.series_ohm + a.via_ohm) - (b.series_ohm + b.via_ohm);
+    } else if (key === "cap") {
+      cmp = a.ground_cap_ff - b.ground_cap_ff;
+    } else {
+      cmp = a.delay_ps - b.delay_ps;
+    }
+    if (cmp !== 0) return cmp * sign;
+    return a.id - b.id;
+  });
+}
+
+export function pexSpefMapByNet(report) {
+  const byNet = new Map();
+  for (const entry of report?.spef_names ?? []) {
+    const port = entry.port ?? null;
+    const rawName = port ?? entry.net_name;
+    const item = {
+      net_id: entry.net_id,
+      net_name: entry.net_name,
+      port,
+      spef_id: entry.spef_id,
+      identifier: entry.identifier,
+      rawName,
+      sanitized: entry.identifier !== rawName,
+    };
+    const list = byNet.get(entry.net_id);
+    if (list) list.push(item);
+    else byNet.set(entry.net_id, [item]);
+  }
+  return byNet;
+}
+
 function canExtractPex() {
   return Boolean(state.lib?.cells[state.selectedCellIdx]) && state.sampleIndex !== SKY130_SAMPLE;
 }
@@ -2156,8 +2309,70 @@ function extractSelectedPex() {
   if (canExtractPex()) {
     const cell = state.lib.cells[state.selectedCellIdx];
     state.pex = state.engine.extractPex(cell.name);
+    state.selectedPexNetId = -1;
+    setTimingMs(state.pex.elapsedMs, "PEX 提取");
   }
   renderPexPanel();
+}
+
+function updatePexSortUi() {
+  const labels = { name: "网名", res: "R", cap: "C", delay_ps: "τ" };
+  const baseTexts = { name: "网络", res: "R (Ω)", cap: "C (fF)", delay_ps: "τ (ps)" };
+  const arrow = state.pexSort.dir === "asc" ? "↑" : "↓";
+  if (els.pexSortPill) {
+    els.pexSortPill.textContent = `${labels[state.pexSort.key] ?? "τ"} ${state.pexSort.dir === "asc" ? "升序" : "降序"}`;
+  }
+  document.querySelectorAll(".pex-sort-btn").forEach((btn) => {
+    const key = btn.dataset.pexSort;
+    const active = key === state.pexSort.key;
+    btn.classList.toggle("active", active);
+    btn.textContent = active ? `${baseTexts[key]} ${arrow}` : baseTexts[key];
+    if (active) btn.setAttribute("aria-sort", state.pexSort.dir === "asc" ? "ascending" : "descending");
+    else btn.removeAttribute("aria-sort");
+  });
+}
+
+function renderPexNetDetail(report, spefByNet) {
+  if (!els.pexNetDetail) return;
+  els.pexNetDetail.replaceChildren();
+  const net = report?.nets?.find((item) => item.id === state.selectedPexNetId);
+  if (!net) {
+    els.pexNetDetail.classList.add("hidden");
+    return;
+  }
+  const head = textElement("div", "pex-detail-head mono", "");
+  head.append(
+    textElement("strong", "", `Net ${net.name}`),
+    textElement("span", "muted-val", `R=${compactNumber(net.series_ohm + net.via_ohm, 5)} Ω · C=${compactNumber(net.ground_cap_ff, 5)} fF · τ=${compactNumber(net.delay_ps, 5)} ps`),
+  );
+  els.pexNetDetail.appendChild(head);
+  const maps = spefByNet.get(net.id) ?? [];
+  if (maps.length) {
+    const mapText = maps.map((m) => `${m.spef_id}: ${m.rawName}${m.sanitized ? ` → ${m.identifier}` : ""}`).join(" | ");
+    els.pexNetDetail.appendChild(textElement("div", "pex-detail-map mono", `SPEF: ${mapText}`));
+  }
+  if (net.layers?.length) {
+    const tbl = document.createElement("table");
+    tbl.className = "rec-table pex-detail-table mono";
+    const thead = document.createElement("thead");
+    thead.innerHTML = "<tr><th>层</th><th>L (µm)</th><th>A (µm²)</th><th>R (Ω)</th><th>C (fF)</th><th>Vias</th></tr>";
+    const tbody = document.createElement("tbody");
+    for (const l of net.layers) {
+      const tr = document.createElement("tr");
+      tr.append(
+        textElement("td", "", `L${l.layer}:D${l.datatype}`),
+        textElement("td", "", compactNumber(l.length_um, 4)),
+        textElement("td", "", compactNumber(l.area_um2, 4)),
+        textElement("td", "", compactNumber(l.series_ohm + l.via_ohm, 4)),
+        textElement("td", "", compactNumber(l.ground_cap_ff, 4)),
+        textElement("td", "", String(l.via_count)),
+      );
+      tbody.appendChild(tr);
+    }
+    tbl.append(thead, tbody);
+    els.pexNetDetail.appendChild(tbl);
+  }
+  els.pexNetDetail.classList.remove("hidden");
 }
 
 function renderPexPanel() {
@@ -2174,6 +2389,13 @@ function renderPexPanel() {
   els.spefCopy.disabled = els.spefDownload.disabled = !spef;
   els.pexResults.classList.toggle("hidden", !report?.net_count);
   els.pexRows.replaceChildren();
+  updatePexSortUi();
+  if (els.pexNameMapRows) els.pexNameMapRows.replaceChildren();
+  if (els.pexNameMapBox) els.pexNameMapBox.classList.add("hidden");
+  if (els.pexNetDetail) {
+    els.pexNetDetail.replaceChildren();
+    els.pexNetDetail.classList.add("hidden");
+  }
 
   if (!run) {
     if (state.sampleIndex === SKY130_SAMPLE) {
@@ -2201,10 +2423,13 @@ function renderPexPanel() {
   els.pexWarnings.textContent = notes.join(" · ");
 
   const traces = pexTraceIds(report, state.netlist);
-  const maxDelay = report.nets[0]?.delay_ps || 1;
+  const spefByNet = pexSpefMapByNet(report);
+  const sortedNets = sortPexNets(report.nets, state.pexSort.key, state.pexSort.dir);
+  const maxDelay = Math.max(...report.nets.map((n) => n.delay_ps), 1e-12);
   const rows = document.createDocumentFragment();
-  for (const net of report.nets) {
+  for (const net of sortedNets) {
     const row = document.createElement("tr");
+    row.dataset.netId = String(net.id);
     const name = textElement("th", "pex-net-name", "");
     name.scope = "row";
     const traceId = traces.get(net.id);
@@ -2212,13 +2437,19 @@ function renderPexPanel() {
       const button = textElement("button", "pex-net-link mono", net.name);
       button.dataset.traceId = traceId;
       button.setAttribute("aria-pressed", "false");
-      button.title = "在画布高亮网络";
+      button.title = "点击高亮并定位电气网络";
       row.className = "pex-traceable";
       name.appendChild(button);
     } else {
       name.textContent = net.name;
       name.title = "画布无可确定的对应网络";
     }
+    const maps = spefByNet.get(net.id) ?? [];
+    if (maps.length) {
+      const mapSummary = maps.map((m) => (m.sanitized ? `${m.spef_id}→${m.identifier}` : m.spef_id)).join(", ");
+      name.appendChild(textElement("span", "pex-spef-sub mono", mapSummary));
+    }
+    if (net.id === state.selectedPexNetId) row.classList.add("selected");
     const tau = textElement("td", "pex-delay", compactNumber(net.delay_ps, 5));
     const bar = textElement("span", "pex-delay-bar", "");
     bar.style.width = `${100 * (net.delay_ps / maxDelay)}%`;
@@ -2230,6 +2461,27 @@ function renderPexPanel() {
   }
   els.pexRows.appendChild(rows);
   updatePexTraceSelection();
+  renderPexNetDetail(report, spefByNet);
+
+  if (els.pexNameMapBox && els.pexNameMapRows && report.spef_names?.length) {
+    els.pexNameMapCount.textContent = String(report.spef_names.length);
+    const mapFrag = document.createDocumentFragment();
+    for (const entry of report.spef_names) {
+      const port = entry.port ?? null;
+      const rawName = port ?? entry.net_name;
+      const sanitized = entry.identifier !== rawName;
+      const tr = document.createElement("tr");
+      const origTd = textElement("td", "", rawName);
+      if (port) origTd.appendChild(textElement("span", "pex-port-tag", "PORT"));
+      const idTd = textElement("td", "", entry.spef_id);
+      const spefTd = textElement("td", "", entry.identifier);
+      if (sanitized) spefTd.appendChild(textElement("span", "pex-sanitized-tag", "清洗"));
+      tr.append(origTd, idTd, spefTd);
+      mapFrag.appendChild(tr);
+    }
+    els.pexNameMapRows.appendChild(mapFrag);
+    els.pexNameMapBox.classList.remove("hidden");
+  }
 }
 
 function updatePexTraceSelection() {
@@ -2287,6 +2539,7 @@ function calculateDerivedLayer() {
     ? `OFFSET ${els.derivedA.value} · ${options.distance} DBU · miter ${options.miter_limit}`
     : `${els.derivedA.value} ${op} ${els.derivedB.value}`;
   state.derived = result.ok ? { result, elapsedMs, description, visible: result.regions.length > 0 } : null;
+  setTimingMs(elapsedMs, "派生布尔");
   renderDerivedResult(result.ok ? "" : result.error);
   if (state.derived?.visible) setViewMode("2d");
   scheduleRender();
@@ -2402,6 +2655,7 @@ function resetViewport() {
   state.baseDrc = state.drc = state.extensionReview = null;
   state.spice = null;
   state.pex = null;
+  state.selectedPexNetId = -1;
   state.hoveredSpiceGate = state.selectedSpiceGate = null;
   state.derived = null;
   els.lvsSchematic.value = "";
@@ -2411,6 +2665,7 @@ function resetViewport() {
   state.mos = null;
   state.analysisErrors = [];
   els.polyCard.classList.add("hidden");
+  els.drcFloatBar.classList.remove("isolated");
   els.drcFloatBar.classList.add("hidden");
   els.tracePill.classList.add("hidden");
   els.cursorCoords.textContent = "X: 0.000 µm  Y: 0.000 µm  (0, 0 DBU)";
@@ -2462,10 +2717,11 @@ function analyzeCell(idx) {
     state.netlist = conn?.netlist ?? null;
     state.mos = conn?.mos ?? null;
   }
-  els.viewportMeta.textContent = `${state.lib.name} · ${cell.name} · ${(state.inputSize / 1024).toFixed(1)} KB`;
+  const polyCount = state.flatData?.polygons.length ?? 0;
+  els.viewportMeta.textContent = `${state.lib.name} · ${cell.name} · ${state.lib.cells.length} 单元 · ${polyCount} 图形 · ${(state.inputSize / 1024).toFixed(1)} KB`;
   renderCurrentLayout();
   if (state.analysisErrors.length) setRightTab("drc");
-  updateTiming(t0);
+  updateTiming(t0, "单元分析");
 }
 
 function clearCurrentLibrary(inputSize = 0) {
@@ -2514,13 +2770,21 @@ function loadGdsBytes(bytes, fileName = "", sampleIndex = null) {
     if (decoded.audit.error_count || decoded.audit.warning_count) setRightTab("drc");
   }
   loadRecordsPage(0);
-  updateTiming(t0);
+  updateTiming(t0, "加载版图");
 }
 
-function updateTiming(start) {
-  state.lastTimingMs = performance.now() - start;
-  els.perfTiming.textContent = `${state.lastTimingMs.toFixed(1)} ms`;
+function setTimingMs(ms, opLabel = "") {
+  state.lastTimingMs = ms;
+  state.lastOpLabel = opLabel;
+  if (els.perfTiming) {
+    els.perfTiming.textContent = `${ms.toFixed(1)} ms`;
+    els.perfTiming.title = opLabel ? `${opLabel} · ${ms.toFixed(2)} ms` : `${ms.toFixed(2)} ms`;
+  }
   updateEngineBadge();
+}
+
+function updateTiming(start, opLabel = "") {
+  setTimingMs(performance.now() - start, opLabel);
 }
 
 function loadBuiltInSample(sampleIdx) {
@@ -2529,6 +2793,11 @@ function loadBuiltInSample(sampleIdx) {
 
 function openBuiltInSample(sampleIdx) {
   try {
+    if (sampleIdx === state.sampleIndex && state.lib && !state.loadError && state.lib.cells.length) {
+      const topIdx = state.lib.cells.findIndex((cell) => cell.name === state.lib.top_cells[0]);
+      analyzeCell(Math.max(0, topIdx));
+      return;
+    }
     loadGdsBytes(state.engine.sample(sampleIdx), "", sampleIdx);
   } catch (error) {
     showOperationStatus(`样例打开失败 · ${error.message}`);
@@ -2576,10 +2845,15 @@ async function openFile(file) {
 
 function updateEngineBadge() {
   if (!state.engine) return;
-  const prefix = state.engine.kind === "wasm-gc" ? "0 imports" : "JS Offline";
-  els.badge.className = "engine-badge mono " + (state.engine.kind === "wasm-gc" ? "wasm" : "js");
+  const isWasm = state.engine.kind === "wasm-gc";
+  const prefix = isWasm ? "0 imports" : "JS Offline";
+  els.badge.className = "engine-badge mono " + (isWasm ? "wasm" : "js");
   els.badge.textContent = `${prefix} · ${state.lastTimingMs.toFixed(1)} ms`;
   els.engineSelect.value = state.engine.kind;
+  if (els.hudEngine) {
+    els.hudEngine.textContent = isWasm ? "Wasm-GC" : "JS";
+    els.hudEngine.className = "hud-engine " + (isWasm ? "wasm" : "js");
+  }
 }
 
 function switchEngine(kind) {
@@ -2599,7 +2873,7 @@ function switchEngine(kind) {
       previous.call(15, NO_INPUT);
       state.engine = next;
       showOperationStatus();
-      updateTiming(start);
+      updateTiming(start, "切换引擎");
       state.pex = null;
       if (state.rightTab === "pex") extractSelectedPex();
       else renderPexPanel();
@@ -2711,11 +2985,18 @@ function wireEvents() {
     }
   }));
   els.lvsUseExtracted.addEventListener("click", useExtractedSpice);
-  els.lvsRingExample.addEventListener("click", () => void runBusy("正在校验环振层次网表", () => {
-    els.lvsSchematic.value = RING_LVS_SCHEMATIC;
+  const runRingLvsDemo = (schematic, label) => void runBusy(label, () => {
+    if (state.lib?.cells[state.selectedCellIdx]?.name !== RING_LVS_CELL) {
+      openBuiltInSample(3);
+    }
+    if (state.rightTab !== "spice") setRightTab("spice");
+    els.lvsSchematic.value = schematic;
     els.lvsSchematicCell.value = RING_LVS_CELL;
-    runLvs({ schematic: RING_LVS_SCHEMATIC });
-  }));
+    runLvs({ schematic });
+  });
+  els.lvsRingExample.addEventListener("click", () => runRingLvsDemo(RING_LVS_SCHEMATIC, "正在校验环振层次网表"));
+  els.lvsFaultWidth?.addEventListener("click", () => runRingLvsDemo(RING_LVS_FAULT_WIDTH, "正在注入并联尺寸偏差"));
+  els.lvsFaultOpen?.addEventListener("click", () => runRingLvsDemo(RING_LVS_FAULT_OPEN, "正在注入环振开路缺陷"));
   els.lvsCompareGolden.addEventListener("click", () => void runBusy("正在运行 LVS", () => {
     runLvs({ golden: els.lvsGolden.value });
   }));
@@ -2726,11 +3007,37 @@ function wireEvents() {
     input.addEventListener("input", () => renderLvsResult(null));
   }
   els.pexExtract.addEventListener("click", () => void runBusy("正在提取寄生 RC", extractSelectedPex));
+  document.querySelectorAll(".pex-sort-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.pexSort;
+      if (!key) return;
+      if (state.pexSort.key === key) {
+        state.pexSort.dir = state.pexSort.dir === "asc" ? "desc" : "asc";
+      } else {
+        state.pexSort = { key, dir: key === "name" ? "asc" : "desc" };
+      }
+      renderPexPanel();
+    });
+  });
   els.pexRows.addEventListener("click", (event) => {
-    const trace = event.target.closest("tr")?.querySelector("[data-trace-id]");
-    if (!trace) return;
-    const id = Number(trace.dataset.traceId);
-    setTracedNet(state.tracedNetId === id ? -1 : id);
+    const row = event.target.closest("tr");
+    if (!row) return;
+    const netId = Number(row.dataset.netId);
+    const trace = row.querySelector("[data-trace-id]");
+    if (trace) {
+      const id = Number(trace.dataset.traceId);
+      const nextId = state.tracedNetId === id ? -1 : id;
+      state.selectedPexNetId = nextId >= 0 && Number.isFinite(netId) ? netId : -1;
+      setTracedNet(nextId);
+      renderPexPanel();
+      if (nextId >= 0 && state.netlist?.nets[nextId]?.bbox) {
+        setViewMode("2d");
+        flyToBBox(state.netlist.nets[nextId].bbox, state.netlist.nets[nextId].name);
+      }
+    } else if (Number.isFinite(netId)) {
+      state.selectedPexNetId = state.selectedPexNetId === netId ? -1 : netId;
+      renderPexPanel();
+    }
     els.dockRight.classList.remove("open");
   });
   els.spefCopy.addEventListener("click", () => void copyDeck(els.spefDeck, els.spefCopyStatus, "SPEF"));
@@ -2802,14 +3109,7 @@ function wireEvents() {
       const visible = state.density.layers.find((l) => !state.hiddenLayers.has(layerKey(l.layer, l.datatype)));
       target = visible ? layerKey(visible.layer, visible.datatype) : layerKey(state.density.layers[0].layer, state.density.layers[0].datatype);
     }
-    state.hiddenLayers.clear();
-    for (const l of state.density.layers) {
-      const k = layerKey(l.layer, l.datatype);
-      if (k !== target) state.hiddenLayers.add(k);
-    }
-    state.activeLayerKey = target;
-    renderLayers();
-    scheduleRender();
+    toggleSoloLayer(target);
   });
   els.fillOpacity.addEventListener("input", () => {
     state.fillAlpha = Number(els.fillOpacity.value) / 100;
@@ -2940,15 +3240,30 @@ function wireEvents() {
     e.target.value = "";
     void loadFile(file);
   });
+  let dragDepth = 0;
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => {
+    if (!els.dropZone.contains(e.target)) e.preventDefault();
+  });
+  els.dropZone.addEventListener("dragenter", (e) => {
+    e.preventDefault();
+    dragDepth += 1;
+    els.dropOverlay.classList.remove("hidden");
+  });
   els.dropZone.addEventListener("dragover", (e) => {
     e.preventDefault();
     els.dropOverlay.classList.remove("hidden");
   });
-  els.dropZone.addEventListener("dragleave", () => els.dropOverlay.classList.add("hidden"));
+  els.dropZone.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) els.dropOverlay.classList.add("hidden");
+  });
   els.dropZone.addEventListener("drop", (e) => {
     e.preventDefault();
+    dragDepth = 0;
     els.dropOverlay.classList.add("hidden");
-    void loadFile(e.dataTransfer.files[0]);
+    const file = e.dataTransfer?.files?.[0];
+    if (file) void loadFile(file);
   });
 
   // Canvas interactions

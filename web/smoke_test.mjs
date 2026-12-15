@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  applyDirectionalDrc, makeFramedPayload, MoonGdsEngine, pexTraceIds,
-  RING_LVS_CELL, RING_LVS_SCHEMATIC,
+  applyDirectionalDrc, formatLvsIssueMembers, makeFramedPayload, MoonGdsEngine,
+  pexSpefMapByNet, pexTraceIds, RING_LVS_CELL, RING_LVS_FAULT_OPEN,
+  RING_LVS_FAULT_WIDTH, RING_LVS_SCHEMATIC, sortPexNets,
 } from "./app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -409,9 +410,157 @@ X1 OUT IN VDD GND PAIR
   assert.equal(skyPex.report.net_count, 0);
   assert.equal(skyPex.spef, null);
 
+  // Hierarchical LVS Clean / parallel-member Width fault / Open fault closed loop
+  assert.equal(frontend.openLayout(s3.out).ok, true);
+  const ringCleanLoop = frontend.compareLvs(RING_LVS_CELL, { schematic: RING_LVS_SCHEMATIC }, {
+    schematicCell: RING_LVS_CELL,
+  });
+  assert.equal(ringCleanLoop.status, "Clean");
+  assert.equal(ringCleanLoop.layout_devices, 10);
+  assert.equal(ringCleanLoop.schematic_devices, 10);
+
+  const ringWidthFault = frontend.compareLvs(RING_LVS_CELL, { schematic: RING_LVS_FAULT_WIDTH }, {
+    schematicCell: RING_LVS_CELL,
+  });
+  assert.equal(ringWidthFault.status, "Mismatch");
+  assert.equal(ringWidthFault.issues.length, 1);
+  const widthIssue = ringWidthFault.issues[0];
+  assert.equal(widthIssue.kind, "Dimension");
+  assert.equal(widthIssue.parameter, "W");
+  assert.equal(widthIssue.schematic_device, "X1/M1A");
+  assert.deepEqual(widthIssue.schematic_members, ["X1/M1A", "X1/M1B"]);
+  assert.deepEqual(formatLvsIssueMembers(widthIssue), [
+    { key: "schematic_members", label: "参考归并成员", members: ["X1/M1A", "X1/M1B"] },
+  ]);
+  assert.deepEqual(
+    formatLvsIssueMembers({ ...widthIssue, layout_members: undefined, schematic_members: undefined }),
+    [],
+  );
+
+  const ringOpenFault = frontend.compareLvs(RING_LVS_CELL, { schematic: RING_LVS_FAULT_OPEN }, {
+    schematicCell: RING_LVS_CELL,
+  });
+  assert.equal(ringOpenFault.status, "Mismatch");
+  const openIssue = ringOpenFault.issues.find((i) => i.kind === "Open");
+  assert.ok(openIssue, JSON.stringify(ringOpenFault));
+  assert.equal(openIssue.measured, 7);
+  assert.equal(openIssue.expected, 6);
+  assert.ok(ringOpenFault.issues.some((i) => i.kind === "Topology"));
+
+  // cmd 121 PEX sorting, SPEF name map, and sanitized bus-label roundtrip
+  const byResAsc = sortPexNets(ringPex.nets, "res", "asc");
+  for (let i = 1; i < byResAsc.length; i++) {
+    assert.ok((byResAsc[i - 1].series_ohm + byResAsc[i - 1].via_ohm) <= (byResAsc[i].series_ohm + byResAsc[i].via_ohm));
+  }
+  const byCapDesc = sortPexNets(ringPex.nets, "cap", "desc");
+  for (let i = 1; i < byCapDesc.length; i++) {
+    assert.ok(byCapDesc[i - 1].ground_cap_ff >= byCapDesc[i].ground_cap_ff);
+  }
+  const byNameAsc = sortPexNets(ringPex.nets, "name", "asc");
+  for (let i = 1; i < byNameAsc.length; i++) {
+    assert.ok(byNameAsc[i - 1].name.localeCompare(byNameAsc[i].name) <= 0);
+  }
+  const ringMap = pexSpefMapByNet(ringPex);
+  assert.equal([...ringMap.values()].flat().length, ringPex.spef_names.length);
+
+  const busGds = invoke(exp, 3, enc.encode(JSON.stringify({
+    name: "BUS_MAP",
+    cells: [{
+      name: "BUS",
+      elements: [
+        rect(7, 0, 0, 3000, 1000),
+        { kind: "text", layer: 7, texttype: 0, origin: [100, 500], text: "DATA[0]" },
+        { kind: "text", layer: 7, texttype: 0, origin: [200, 500], text: "DATA_0_" },
+        rect(7, 0, 3000, 1000, 4000),
+      ],
+    }],
+  })));
+  assert.equal(busGds.status, 0);
+  assert.equal(frontend.openLayout(busGds.out).ok, true);
+  const busPex = frontend.extractPex("BUS").result;
+  assert.equal(busPex.ok, true);
+  assert.equal(busPex.report.spef_names.length, 3);
+  const busMap = pexSpefMapByNet(busPex.report);
+  const busEntries = [...busMap.values()].flat();
+  const bracketEntry = busEntries.find((e) => e.rawName === "DATA[0]");
+  const collisionEntry = busEntries.find((e) => e.rawName === "DATA_0_");
+  const portlessEntry = busEntries.find((e) => e.port === null);
+  assert.ok(bracketEntry && bracketEntry.identifier === "DATA_0_" && bracketEntry.sanitized === true);
+  assert.ok(collisionEntry && collisionEntry.identifier === "DATA_0__2" && collisionEntry.sanitized === true);
+  assert.ok(portlessEntry);
+  for (const entry of busPex.report.spef_names) {
+    assert.ok(busPex.spef.includes(`${entry.spef_id} ${entry.identifier}\n`));
+  }
+
   console.log(
     `[smoke_test] ${label}: ALL PASS (presets, exports, SPICE, hierarchical LVS, Boolean/Sizing, directional DRC, PEX/SPEF)`
   );
+}
+
+function collectPresetSnapshots(exp) {
+  const dec = new TextDecoder();
+  const frontend = new MoonGdsEngine(exp, "parity");
+  const snapshots = {};
+  for (const sampleIdx of [3, 1, 0, 6, 2]) {
+    const bytes = frontend.sample(sampleIdx);
+    const lib = frontend.openLayout(bytes);
+    assert.equal(lib.ok, true);
+    const topName = lib.top_cells[0] ?? lib.cells[0].name;
+    const topIdx = lib.cells.findIndex((c) => c.name === topName);
+    const flat = frontend.callJson(102, new Uint8Array(0), topIdx, -1, 1);
+    const density = frontend.callJson(107, new Uint8Array(0), topIdx, 4, 4);
+    const drc = frontend.callJson(108, new Uint8Array(0), topIdx);
+    const conn = frontend.callJson(112, new Uint8Array(0), topIdx);
+    const directional = frontend.analyze(120, topName, { axis: "both" });
+    const spice = frontend.analyze(117, topName);
+    const pex = frontend.analyze(121, topName);
+    snapshots[sampleIdx] = {
+      byteLength: bytes.length,
+      libName: lib.name,
+      topCells: lib.top_cells,
+      cellCount: lib.cells.length,
+      auditErrors: lib.audit.error_count,
+      auditWarnings: lib.audit.warning_count,
+      flatPolys: flat.ok ? flat.polygons.length : null,
+      densityLayers: density.density?.layers.length ?? 0,
+      drcViolations: drc.drc?.violation_count ?? null,
+      directionalOk: directional.ok,
+      isolatedCount: directional.isolated_nets?.length ?? null,
+      netCount: conn.netlist?.net_count ?? null,
+      mosCount: conn.mos?.gate_count ?? null,
+      spiceOk: spice.ok,
+      spiceMosfets: spice.mosfets?.length ?? null,
+      pexOk: pex.ok,
+      pexNets: pex.report?.net_count ?? null,
+      pexSpefNames: pex.report?.spef_names ?? null,
+      spefHead: pex.spef ? pex.spef.slice(0, 80) : null,
+      spefBytes: pex.spef ? pex.spef.length : 0,
+      summary: dec.decode(invoke(exp, 106).out).length > 0,
+    };
+  }
+  return snapshots;
+}
+
+function assertOfflineAndResponsiveStructure() {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "styles.css"), "utf8");
+  const js = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  for (const [name, src] of [["index.html", html], ["styles.css", css], ["app.js", js]]) {
+    const cleaned = src.replaceAll("http://www.w3.org/2000/svg", "");
+    assert.equal(/https?:\/\//i.test(cleaned), false, `Unexpected external URL in ${name}`);
+  }
+  for (const sampleId of [3, 1, 0, 6, 2]) {
+    assert.ok(html.includes(`data-sample="${sampleId}"`), `Missing preset ${sampleId}`);
+  }
+  for (const id of [
+    "lvs-ring-example", "lvs-fault-width", "lvs-fault-open",
+    "pex-name-map-box", "pex-net-detail", "hud-zoom", "hud-engine", "layer-vis-pill",
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `Missing element #${id}`);
+  }
+  assert.ok(css.includes("@media (max-width: 960px)"), "Missing tablet/mobile breakpoint");
+  assert.ok(css.includes("@media (max-width: 560px)"), "Missing narrow 420px breakpoint");
+  console.log("[smoke_test] offline self-containment & 5-preset parity structure: PASS");
 }
 
 // Retained requests use a four-byte big-endian UTF-8 length with no GDS suffix.
@@ -428,3 +577,10 @@ await testEngine("wasm-gc", instance.exports);
 
 const jsMod = await import(pathToFileURL(jsPath).href);
 await testEngine("js", jsMod);
+
+assert.deepEqual(
+  collectPresetSnapshots(instance.exports),
+  collectPresetSnapshots(jsMod),
+);
+console.log("[smoke_test] dual-engine 5-preset parity: ALL PASS");
+assertOfflineAndResponsiveStructure();

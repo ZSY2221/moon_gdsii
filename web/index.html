@@ -25,11 +25,11 @@
 
     <div class="tb-group tb-samples" role="group" aria-label="Built-in IC Macros">
       <div class="segmented" id="sample-switch">
-        <button class="seg-btn active" data-sample="3" title="5-Stage CMOS Ring Oscillator (DRC Clean)">Ring Osc</button>
-        <button class="seg-btn" data-sample="1" title="Hierarchical 4x4 SRAM Macro (DRC Clean)"><span class="lbl-full">4×4 </span>SRAM</button>
-        <button class="seg-btn" data-sample="0" title="CMOS NAND2 Standard Cell (DRC Clean)">NAND2</button>
-        <button class="seg-btn" data-sample="2" title="Tapeout &amp; DRC Defect Sample">Defects</button>
-        <button class="seg-btn" data-sample="6" title="sky130_fd_sc_hd__nand2_1 · SkyWater SKY130 HD">SKY130 NAND2</button>
+        <button class="seg-btn active" data-sample="3" title="5 级 CMOS 环形振荡器 · DRC Clean / 层次化 LVS / PEX">Ring Osc</button>
+        <button class="seg-btn" data-sample="1" title="层次化 4×4 SRAM 阵列 · DRC Clean"><span class="lbl-full">4×4 </span>SRAM</button>
+        <button class="seg-btn" data-sample="0" title="CMOS NAND2 标准单元 · DRC Clean / LVS / PEX">NAND2</button>
+        <button class="seg-btn" data-sample="6" title="sky130_fd_sc_hd__nand2_1 · SkyWater SKY130 HD">SKY130<span class="lbl-full"> NAND2</span></button>
+        <button class="seg-btn" data-sample="2" title="流片审计与 DRC 缺陷演练样例">Defects</button>
       </div>
       <label class="btn btn-outline tb-open-desk" for="file-input" title="Load Local GDSII Stream">打开 .gds</label>
       <input id="file-input" type="file" accept=".gds,.gds2,.sf" hidden />
@@ -74,7 +74,10 @@
     <aside id="dock-left" class="dock dock-left">
       <section class="pane pane-lsw">
         <div class="pane-head">
-          <h2>图层 (LSW)</h2>
+          <div class="lsw-title-wrap">
+            <h2>图层 (LSW)</h2>
+            <span id="layer-vis-pill" class="pill mono" title="当前可见图层 / 总图层">0/0</span>
+          </div>
           <div class="head-actions">
             <button id="btn-layers-all" class="tiny-btn">全显</button>
             <button id="btn-layers-solo" class="tiny-btn">独显</button>
@@ -168,6 +171,7 @@
             <div id="scale-bar" class="scale-line"></div>
             <span id="scale-label">1.00 µm</span>
           </div>
+          <span id="hud-zoom" class="hud-zoom" title="当前视图缩放倍率">1.00×</span>
           <span class="hud-sep cursor-coords-sep"></span>
           <span id="cursor-coords">X: 0.000 µm  Y: 0.000 µm  (0, 0 DBU)</span>
         </div>
@@ -175,6 +179,8 @@
           <a id="process-source" class="process-source hidden" href="./engine/THIRD_PARTY_NOTICES.txt">SkyWater SKY130 HD · Apache-2.0</a>
           <span id="viewport-meta" class="hud-meta">Ready</span>
           <span class="hud-sep hud-meta-sep"></span>
+          <span id="hud-engine" class="hud-engine" title="当前离线计算引擎">Wasm-GC</span>
+          <span class="hud-sep hud-engine-sep"></span>
           <span id="perf-timing" class="hud-timing">0.0 ms</span>
         </div>
       </footer>
@@ -270,6 +276,16 @@
           </section>
           <section class="analysis-section">
             <h2>LVS 校验</h2>
+            <div class="lvs-quick-bar">
+              <button id="lvs-ring-example" class="tiny-btn lvs-quick-btn" type="button"
+                title="一键切换至 5 级环振并校验 X1..X5 层次化黄金网表 (Clean)">5 级环振 X1..X5 黄金网表 (Clean)</button>
+              <div class="lvs-quick-row">
+                <button id="lvs-fault-width" class="tiny-btn lvs-quick-btn fault" type="button"
+                  title="注入跨单位并联手指尺寸偏差 (900n + 900n 并联总宽 1.8u vs 版图 1u)">注入尺寸偏差 (并联 W)</button>
+                <button id="lvs-fault-open" class="tiny-btn lvs-quick-btn fault" type="button"
+                  title="注入层次化环振节点开路缺陷 (Open + Topology)">注入开路缺陷 (Open)</button>
+              </div>
+            </div>
             <fieldset id="lvs-controls" class="analysis-fields" disabled>
               <div class="analysis-actions">
                 <select id="lvs-golden" class="cmp-select mono" aria-label="内置黄金网表">
@@ -282,8 +298,6 @@
                 <label for="lvs-schematic">参考 SPICE</label>
                 <button id="lvs-use-extracted" class="tiny-btn" disabled>填入当前提取 SPICE</button>
               </div>
-              <button id="lvs-ring-example" class="tiny-btn lvs-example" disabled
-                title="适用于 Ring Osc 顶层。修改第一级 M1 的 W 可查看 X1/M1 诊断。">载入并校验五级环振示例</button>
               <textarea id="lvs-schematic" class="analysis-input mono" rows="5" spellcheck="false"
                 placeholder=".SUBCKT …"></textarea>
               <details id="lvs-options" class="lvs-options">
@@ -359,17 +373,34 @@
         <div class="scroll-area analysis-scroll">
           <section class="analysis-section">
             <div class="analysis-actions">
-              <h2>逐网寄生 RC <span class="pill mono">τ 降序</span></h2>
+              <h2>逐网寄生 RC <span id="pex-sort-pill" class="pill mono">τ 降序</span></h2>
               <button id="pex-extract" class="tiny-btn" disabled>重新提取</button>
             </div>
             <p id="pex-status" class="analysis-note" role="status"></p>
             <p id="pex-warnings" class="analysis-note analysis-warning"></p>
             <div id="pex-results" class="pex-net-scroll hidden" tabindex="0" role="region" aria-label="逐网 RC 估算">
               <table class="rec-table pex-table mono">
-                <thead><tr><th scope="col">网络</th><th scope="col">R (Ω)</th><th scope="col">C (fF)</th><th scope="col">τ (ps)</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th scope="col"><button type="button" class="pex-sort-btn" data-pex-sort="name">网络</button></th>
+                    <th scope="col"><button type="button" class="pex-sort-btn" data-pex-sort="res">R (Ω)</button></th>
+                    <th scope="col"><button type="button" class="pex-sort-btn" data-pex-sort="cap">C (fF)</button></th>
+                    <th scope="col"><button type="button" class="pex-sort-btn active" data-pex-sort="delay_ps" aria-sort="descending">τ (ps) ↓</button></th>
+                  </tr>
+                </thead>
                 <tbody id="pex-rows"></tbody>
               </table>
             </div>
+            <div id="pex-net-detail" class="pex-net-detail hidden"></div>
+            <details id="pex-name-map-box" class="lvs-options pex-name-map-box hidden">
+              <summary>原始网名 ↔ SPEF 标识符映射 <span id="pex-name-map-count" class="pill mono">0</span></summary>
+              <div class="pex-map-scroll">
+                <table class="rec-table pex-map-table mono">
+                  <thead><tr><th>原始网名 / 端口</th><th>ID</th><th>SPEF 标识符</th></tr></thead>
+                  <tbody id="pex-name-map-rows"></tbody>
+                </table>
+              </div>
+            </details>
           </section>
           <section class="analysis-section">
             <div class="analysis-actions">
@@ -377,9 +408,9 @@
               <button id="spef-copy" class="tiny-btn" disabled>复制</button>
               <button id="spef-download" class="tiny-btn" disabled>下载 .spef</button>
             </div>
-            <p class="analysis-note">示例 CMOS 工艺近似。每网采用集总串联电阻（含过孔）和对地电容。SPEF 交换已用 OpenSTA 和 OpenTimer Parser-SPEF 验证。</p>
             <p id="spef-copy-status" class="analysis-note" role="status"></p>
             <pre id="spef-deck" class="source-deck mono hidden" tabindex="0" aria-label="生成的 SPEF 文本"></pre>
+            <p class="analysis-note pex-boundary-note">适用边界：示例 CMOS 工艺近似，每网导出单段集总串联电阻（含过孔）与远端对地电容，不含分布式 RC 分支与网间耦合电容；顶层 GDSII 标签按双向端口（B）导出并记录清洗映射。文本与 RC 口径已通过 OpenSTA 2.0.17 与 OpenTimer Parser-SPEF 互操作验证。</p>
           </section>
         </div>
       </div>

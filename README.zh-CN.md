@@ -4,6 +4,27 @@
 
 [English README](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/README.md) · [性能基准](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BENCHMARK.md) · [gdstk 对拍](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md) · [生态查重](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/DEDUP_AUDIT.md) · [Bridge 协议](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BRIDGE.md) · [在线查看器](https://zsy2221.github.io/moon_gdsii/)
 
+## 最小可运行示例
+
+以下 12 行纯 MoonBit 示例演示构图（两块重叠 Metal1 矩形）、布尔并集、严格层次化 DRC 与二进制 GDSII 编码导出（按[快速上手](#快速上手)建好工程后可直接贴入 `cmd/main/main.mbt` 运行）：
+
+```moonbit
+fn main {
+  let a = @gdsii.Boundary::rect(7, 0, 0, 0, 200, 100)
+  let b = @gdsii.Boundary::rect(7, 0, 100, 0, 300, 100)
+  let merged = try! @gdsii.boolean_or([a.points], [b.points])
+  let cell = @gdsii.GdsCell::new("TOP", elements=[Boundary(a), Boundary(b)])
+  let lib = @gdsii.GdsLibrary::new("DEMO", cells=[cell])
+  let drc = try! @gdsii.check_drc(lib, "TOP", strict_hierarchy=true)
+  let gds = try! @gdsii.encode_library(lib)
+  println(
+    "merged=\{merged.length()} drc=\{drc.violation_count} bytes=\{gds.length()}",
+  )
+}
+```
+
+预期输出：`merged=1 drc=0 bytes=234`。
+
 ## 核心架构
 
 | 文件 | 核心职责 |
@@ -170,6 +191,21 @@ moon -C examples/gds_cli run --deny-warn --target wasm-gc . -- pex --json --spef
 - CMP 对可吸附到整数 DBU 的正交几何使用整数并集，其余简单轮廓使用浮点扫描积分。DRC 使用示例 CMOS 规则，并列出近似规则。MOS 对同向旋转矩形提供沟道估算，并报告未检查的候选。非正交扩散区的网络结果可能不完整。
 - `region_boolean` 支持并、交、异或和差集。`region_offset` 和 `size_layer` 以 DBU 为单位扩展或回缩直边轮廓。区域运算将输入和输出顶点吸附到指定网格，当全局网格索引超出可精确表示的整数范围时采用局部网格原点。小于指定精度的间隙、短边和孔洞可能合并或消失。
 
+## MoonBit EDA 生态联动与适用边界
+
+`ZSY2221/gdsii` 定位为底层的 GDSII、版图几何与网表基础层，通过三类标准文件边界对接上游 EDA 工具及 MoonBit 社区生态包：二进制 Calma GDSII v6.0（`.gds`）、四端 MOS SPICE 子电路（`.cir` / `.spice`）以及集中参数 IEEE 1481-1998 `.spef`。
+
+| 目标工具 / 生态包 | 交换格式 | 已验证联动能力 | 适用与兼容边界 |
+| --- | --- | --- | --- |
+| **KLayout / `gdstk` (1.0.2)** | `.gds`（Calma GDSII v6.0） | 与 `gdstk 1.0.2` 完成双向往返对拍（总计 1,284 项检查，含 SKY130 `inv_1` / `nand2_1` 及工艺特征夹具）；标准 `.gds` 可直接导入 KLayout 等版图工具查看。 | 仅覆盖常用 GDSII v6.0 元素及选定元数据（`REAL4` 只读；超 8191 顶点采用多 `XY` 扩展；`PATHTYPE=1` 半圆端帽使用 16 弦段近似，与 `gdstk` 22 弦段存在已知弦差；不支持 OASIS 或 LEF/DEF）。 |
+| **`ngspice` (36)** | `.cir` / `.spice`（四端 MOS `.SUBCKT`） | 导出的 INV、NAND2、五级环振和 4×4 6T SRAM 网表已使用 `ngspice 36` 与通用 1.8 V Level 1 模型卡完成仿真验证。 | 要求轴对齐矩形 CMOS 沟道、显式衬底偏置（默认 `VDD`/`GND`）及微米级数值 W/L；不包含 PDK `.MODEL` 模型卡、阻容寄生反标、FinFET 参数或其他无源/有源器件。 |
+| **OpenSTA (2.0.17) / OpenTimer (`Parser-SPEF`)** | `.spef`（IEEE 1481-1998 集中参数 RC） | OpenSTA 配合同名 Verilog 设计成功载入反相器 `.spef`；OpenTimer `Parser-SPEF` 成功解析带端口与无端口样本，单位（`PS`/`FF`/`OHM`）及 R/C 与 JSON 报告偏差在 1 ppm 以内。 | 基于用户传入 `PexLayerRule` 工艺系数（默认示例 CMOS 表）输出单段集总串联 R 与远端对地 C；不含分布式 RC 分支、网间耦合电容及电感；顶层标签导出为双向端口（`B`），清洗后的标识符映射记录于 `spef_names`。 |
+| **社区电路仿真包（如 `hsy-bit/moonbit-circuit-solver`）** | `.cir` / SPICE 子电路 | 在晶体管/模拟仿真环节共享 SPICE 网表文本交换边界。 | 已审阅版本将 MOS 建模为三端 `D/G/S` 与模型名；无损接入 `ZSY2221/gdsii` 导出网表需下游补充四端衬底 `B`、`W`/`L` 参数及 `.SUBCKT` 展开支持。 |
+| **社区寄生 / 时序检查包（如 `alicedhaha/moonrcinspect`、`yesuifengliu/sta`、`SongYZZZ/moon-liberty`）** | `.spef`（及邻接 `.lib`/STA 流程） | `*D_NET` 可向寄生检查工具传递集总 R 与对地 C；与 `.lib` 表征及门级静态时序分析互补。 | GDSII 标签不含驱动方向信息，导出端口均为双向 `B`，而 `moonrcinspect` 的 Elmore 分析要求单一驱动源与连通 RC 树（且其已审阅版本在当前 `moonc v1.0.0-rc2` 下存在旧语法/依赖构建报错）；本库不解析 Verilog、SDC 或 `.lib`。 |
+| **社区布线 / PCB 包（如 `zhuguiyuan/eda-router`、`001-Elsa/gerberguard`）** | `.gds` 流片输出 / 邻接板级领域 | 布线结果可通过 `GdsLibrary` / `Path` / `Boundary` API 序列化为 `.gds`；`gerberguard` 负责板级 RS-274X Gerber 检查。 | 不内置布线结果自动转 GDS 适配器，也不支持 Gerber 读写；芯片掩模 GDSII 与印制板 Gerber 分属不同制造工艺域。 |
+
+详细对拍数据与互操作记录见 [生态查重审计](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/DEDUP_AUDIT.md) 与 [对拍及 SPEF 报告](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md)。
+
 ## 0.4.0 实测
 
 层次化 DRC 按方向缓存引用单元的局部检查结果，并将违规映射到顶层坐标。最大规则距离内的跨实例几何做合并检查，覆盖多边形传递合并所需的邻接轮廓。非正交变换、缩放、分数坐标和密集交互可触发平铺回退。也可直接用 `check_drc_flat` 对照。
@@ -187,7 +223,7 @@ moon -C examples/gds_cli run --deny-warn --target wasm-gc . -- pex --json --spef
 
 发布验证使用 WSL 中的 `moon 0.1.20261207`、`moonc v1.0.0-rc2` 与 Linux Node.js 24。外部对拍使用 Python 3.12 和独立虚拟环境。
 
-三端各通过 254 项核心测试。50 个畸形输入用例覆盖记录长度、截断、循环引用和非法实数编码。流式回归还遍历反相器夹具的所有截断前缀。
+三端各通过 262 项核心测试。50 个畸形输入用例覆盖记录长度、截断、循环引用和非法实数编码。流式回归还遍历反相器夹具的所有截断前缀。
 
 ```sh
 python3 -m venv tools/oracle/venv

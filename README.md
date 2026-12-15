@@ -4,6 +4,27 @@ Pure MoonBit GDSII streaming codec and layout library for hierarchical flattenin
 
 [简体中文](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/README.zh-CN.md) · [Benchmarks](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BENCHMARK.md) · [gdstk Cross-Validation](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md) · [Ecosystem Audit](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/DEDUP_AUDIT.md) · [Bridge Protocol](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/BRIDGE.md) · [Live Viewer](https://zsy2221.github.io/moon_gdsii/)
 
+## Minimal Example
+
+Build two overlapping Metal1 rectangles, run a Boolean union and strict hierarchical DRC, and encode binary GDSII in 12 lines of pure MoonBit (paste into `cmd/main/main.mbt` after setting up a project as in [Quick Start](#quick-start)):
+
+```moonbit
+fn main {
+  let a = @gdsii.Boundary::rect(7, 0, 0, 0, 200, 100)
+  let b = @gdsii.Boundary::rect(7, 0, 100, 0, 300, 100)
+  let merged = try! @gdsii.boolean_or([a.points], [b.points])
+  let cell = @gdsii.GdsCell::new("TOP", elements=[Boundary(a), Boundary(b)])
+  let lib = @gdsii.GdsLibrary::new("DEMO", cells=[cell])
+  let drc = try! @gdsii.check_drc(lib, "TOP", strict_hierarchy=true)
+  let gds = try! @gdsii.encode_library(lib)
+  println(
+    "merged=\{merged.length()} drc=\{drc.violation_count} bytes=\{gds.length()}",
+  )
+}
+```
+
+Expected output: `merged=1 drc=0 bytes=234`.
+
 ## Architecture Overview
 
 | Module File | Responsibilities |
@@ -170,6 +191,21 @@ Without `--json` or `--spef`, the command prints SPEF to standard output. `extra
 - CMP uses integer union for snappable orthogonal geometry and floating-point integration for other simple contours. DRC reports approximate checks against the built-in CMOS example rules. MOS recognizes co-oriented rotated rectangular channels and reports unchecked candidates. Net extraction can be incomplete for non-orthogonal diffusion.
 - `region_boolean` computes union, intersection, XOR, and difference. `region_offset` and `size_layer` expand or shrink straight-edge contours in DBU. The region engine snaps input and output vertices to the requested grid and uses a local grid origin when world-coordinate indices exceed exact integer precision. Gaps, edges, and holes below the requested precision may merge or disappear.
 
+## MoonBit EDA Ecosystem Interoperability & Compatibility Boundaries
+
+`ZSY2221/gdsii` serves as the physical GDSII, geometry, and netlist foundation layer and exchanges data with upstream EDA tools and MoonBit community packages over three standard file boundaries: binary Calma GDSII v6.0 (`.gds`), four-terminal MOS SPICE subcircuits (`.cir` / `.spice`), and lumped IEEE 1481-1998 `.spef`.
+
+| Target Tool / Package | Exchange Format | Verified Interoperability | Compatibility Boundary |
+| --- | --- | --- | --- |
+| **KLayout / `gdstk` (1.0.2)** | `.gds` (Calma GDSII v6.0) | Bidirectional round-trip cross-validated against `gdstk 1.0.2` (1,284 oracle checks including SKY130 `inv_1` / `nand2_1` and process-feature fixtures); standard `.gds` opens in GDSII viewers such as KLayout. | Common GDSII v6.0 elements and selected metadata only (`REAL4` read-only; multi-`XY` extension for >8191 vertices; `PATHTYPE=1` uses 16 chord segments per semicircle vs `gdstk`'s 22; no OASIS or LEF/DEF). |
+| **`ngspice` (36)** | `.cir` / `.spice` (4-terminal MOS `.SUBCKT`) | Exported INV, NAND2, 5-stage ring oscillator, and 4×4 6T SRAM decks verified with `ngspice 36` using generic 1.8 V Level 1 model cards. | Axis-aligned rectangular CMOS channels with explicit bulk ties (`VDD`/`GND` default) and numeric W/L in µm; no PDK `.MODEL` cards, passive R/C back-annotation, FinFET parameters, or non-MOS devices. |
+| **OpenSTA (2.0.17) / OpenTimer (`Parser-SPEF`)** | `.spef` (IEEE 1481-1998 lumped RC) | OpenSTA loaded the inverter `.spef` with a linked Verilog design; OpenTimer `Parser-SPEF` parsed port and portless fixtures and recovered units (`PS`/`FF`/`OHM`) and R/C within 1 ppm. | Lumped series R + far-end ground C from user-supplied `PexLayerRule` tables (illustrative CMOS defaults); no distributed RC trees/branches, inter-net coupling C, or inductance; top-cell labels emit bidirectional (`B`) ports and sanitized identifiers are mapped in `spef_names`. |
+| **Community Circuit Simulators (e.g. `hsy-bit/moonbit-circuit-solver`)** | `.cir` / SPICE subcircuit | Shares the SPICE netlist exchange boundary at the analog/transistor simulation stage. | Inspected revision models MOS with 3 terminals (`D/G/S`) and model name only; lossless ingestion of `ZSY2221/gdsii` decks requires downstream support for 4-terminal bulk (`B`), `W`/`L`, and `.SUBCKT` expansion. |
+| **Community RC / Timing Packages (e.g. `alicedhaha/moonrcinspect`, `yesuifengliu/sta`, `SongYZZZ/moon-liberty`)** | `.spef` (and adjacent `.lib`/STA flow) | `*D_NET` carries lumped R and ground C for parasitic inspection; complementary to Liberty `.lib` and gate-level STA stages. | GDSII labels carry no driver direction so exported ports are bidirectional (`B`), whereas `moonrcinspect`'s Elmore path expects a single driver and connected RC tree (and its audited revision failed to build on `moonc v1.0.0-rc2`); `ZSY2221/gdsii` does not parse Verilog, SDC, or `.lib`. |
+| **Community Routing / PCB Packages (e.g. `zhuguiyuan/eda-router`, `001-Elsa/gerberguard`)** | `.gds` stream-out / adjacent fabrication domain | Routing topologies can be serialized to `.gds` via `GdsLibrary`/`Path`/`Boundary` APIs; `gerberguard` serves board-level RS-274X Gerber preflight. | No built-in router-to-GDS adapter or Gerber import/export; silicon IC mask GDSII and PCB Gerber target distinct fabrication domains. |
+
+See the [Ecosystem Audit](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/DEDUP_AUDIT.md) and [gdstk Cross-Validation & SPEF Report](https://github.com/ZSY2221/moon_gdsii/blob/v0.4.0/docs/ORACLE_REPORT.md) for recorded test logs and boundary details.
+
 ## 0.4.0 Measurements
 
 Hierarchical DRC caches a referenced body in local coordinates by orientation and reflects or rotates coordinates with the instance placement. Boundary components within the largest rule distance are checked together, including transitive neighbors needed for polygon unions. Non-Manhattan placements, magnification, fractional coordinates, and dense interaction can trigger flat DRC. `check_drc_flat` is available for reference comparisons.
@@ -187,7 +223,7 @@ The paired three-backend runs cover 16,992 and 57,112 clean array polygons plus 
 
 Release verification uses `moon 0.1.20261207`, `moonc v1.0.0-rc2`, and Linux Node.js 24 in WSL. External comparison uses Python 3.12 in a virtual environment.
 
-Each core backend passes 254 tests. Fifty malformed-input cases cover record lengths, truncation, cycles, and invalid real encoding. The stream regression also checks every truncated prefix of the inverter fixture.
+Each core backend passes 262 tests. Fifty malformed-input cases cover record lengths, truncation, cycles, and invalid real encoding. The stream regression also checks every truncated prefix of the inverter fixture.
 
 ```sh
 python3 -m venv tools/oracle/venv
